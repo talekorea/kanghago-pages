@@ -458,7 +458,7 @@
   <button class="lang-btn" data-lang="en" onclick="setLang('en')" data-i18n="lang.en">English</button>
 </div>
 
-<h1><span data-i18n="app.title">인보이스 통합 도구</span> <span style="font-size:14px;color:var(--gold);font-weight:normal;" id="appVer" title="이 버전이 최신인지 사장님과 대조 — 다르면 브라우저 새로고침(Ctrl+Shift+R) 또는 최신 파일로 교체">v3.2.258</span> <span id="staffHeaderInfo" style="font-size:11px; color:#888; font-weight:normal; margin-left:8px;"></span> <span id="blNoHeader" style="font-size:12px; font-weight:700; color:#1B5E9A; font-family:ui-monospace,monospace; margin-left:8px;"></span></h1>
+<h1><span data-i18n="app.title">인보이스 통합 도구</span> <span style="font-size:14px;color:var(--gold);font-weight:normal;" id="appVer" title="이 버전이 최신인지 사장님과 대조 — 다르면 브라우저 새로고침(Ctrl+Shift+R) 또는 최신 파일로 교체">v3.2.259</span> <span id="staffHeaderInfo" style="font-size:11px; color:#888; font-weight:normal; margin-left:8px;"></span> <span id="blNoHeader" style="font-size:12px; font-weight:700; color:#1B5E9A; font-family:ui-monospace,monospace; margin-left:8px;"></span></h1>
 <p class="intro" data-i18n="app.intro">HS코드 · 세율 · 환율 · 작업비(제품별) · 박스 · 부대비용 · 원산지증명 FTA를 한 화면에서 처리. 자동 분배 계산으로 제품별 최종 USD 단가를 미리 봅니다.</p>
 
 <!-- Phase C-C1·C4: 5단계 워크플로 진행판 (게이트 상태 포함) -->
@@ -1071,13 +1071,15 @@
   <div class="warn-banner" data-i18n="tip.box" data-i18n-html>
     💡 상품 표의 <strong>박스번호</strong>에 <code>1</code>, <code>1-3</code>, <code>1,2,5</code> 형식으로 입력하면 박스가 자동 생성됩니다.
   </div>
+  <!-- [v3.2.259 T-0050] 국내 배송은 사서함에 한 번(「배송방식 선택」) — 모든 박스에 같은 값. 박스마다 다른 값이 이미 저장된 사서함은 경고만(자동 덮어쓰기 0). -->
+  <div id="t50ShipNote" style="margin:0 0 10px; font-size:12px; color:#1B5E9A;"></div>
   <div class="table-wrap">
     <table id="boxTable">
       <thead>
         <tr>
           <th style="width:100px" data-i18n="th.box_no_col">박스번호</th>
+          <th style="width:70px">포장</th>
           <th data-i18n="th.box_products">포함 상품</th>
-          <th style="width:90px" data-i18n="th.ship_type">배송</th>
           <th class="num" style="width:90px" data-i18n="th.kg">무게 KG</th>
           <th class="num" style="width:75px" data-i18n="th.w">가로 cm</th>
           <th class="num" style="width:75px" data-i18n="th.h">세로 cm</th>
@@ -3782,6 +3784,15 @@ async function ensureSchema() {
       });
       log('  + Boxes.배송방식', 'ok');
     }
+    // [v3.2.259 T-0050] 포장종류(박스 / 파레트 / 마대) — 사장님 승인 2026-11-23 21:12(T-0050 §7). 빈 값 = 박스(기존 레코드 그대로).
+    if (!existing.has('포장종류')) {
+      await addField(TABLES.Boxes, {
+        name: '포장종류',
+        type: 'singleSelect',
+        options: { choices: [{ name: '박스' }, { name: '파레트' }, { name: '마대' }] }
+      });
+      log('  + Boxes.포장종류', 'ok');
+    }
   }
 
   // Customers 테이블 (사서함별 고객 정보)
@@ -4800,9 +4811,11 @@ async function loadShipment(forceId) {
       `/${TABLES.Boxes}?filterByFormula=${encodeURIComponent(`SEARCH('${shipmentName}',ARRAYJOIN({Shipment}))`)}`
     );
     state.boxes = {};
+    const _t50Ships = new Set();   // [T-0050] 저장된 박스 배송방식 값(정규화) — 2개 이상 = 박스마다 다름 → 경고만
     allBoxes.forEach(b => {
-      const num = String(b.fields['박스순번'] || '');
+      const num = t50KeyOfRecord(b.fields);   // [T-0050] 파레트 · 마대 = 접두어 키(P1 · M1) · 박스 = 박스순번 그대로
       if (!num) return;
+      if (String(b.fields['배송방식'] || '').trim()) _t50Ships.add(normalizeShipType(b.fields['배송방식']));
       state.boxes[num] = {
         num,
         recordId: b.id,
@@ -4815,6 +4828,7 @@ async function loadShipment(forceId) {
         products: []
       };
     });
+    state._t50ShipMixed = _t50Ships.size > 1;
     log(`✓ ${allBoxes.length}개 박스 로드됨`, 'ok');
 
     // v3.0.6: 부대비용/CO는 자동값이라 체크 복원 불필요. 단 국내운임/택배 적용여부 + 수정 금액만 복원.
@@ -5220,7 +5234,8 @@ function buildGroupHeader(gk, ordered) {
     +       `<option value="한중"${curFta==='한중'?' selected':''}>한중FTA</option>`
     +       `<option value="아태"${curFta==='아태'?' selected':''}>아태협정</option>`
     +     `</select>`
-    +     `<label style="display:inline-flex; flex-direction:column; align-items:center; gap:1px;"><span style="font-size:10px; font-weight:700; color:var(--gold);">📦 박스번호</span><input class="grp-box-input" type="text" placeholder="박스#" title="박스번호 자동 적용 (Tab/blur) — 작업자 핵심 입력 (v3.2.17)" style="width:96px; height:38px; font-size:18px; font-weight:800; padding:4px 8px; text-align:center; border:3px solid var(--gold); border-radius:8px; background:#fff7e6; color:var(--navy); box-shadow:0 2px 6px rgba(201,151,58,0.25); font-family:ui-monospace,monospace;" /></label>`
+    +     `<label style="display:inline-flex; flex-direction:column; align-items:center; gap:1px;"><span style="font-size:10px; font-weight:700; color:var(--gold);">📦 박스번호</span><span style="display:inline-flex; align-items:center; gap:3px;"><b class="t50-kind-pre" style="font-size:16px; color:var(--navy); min-width:10px;">${t50KindInfo(t50CurKind(gk)).p}</b><input class="grp-box-input" type="text" placeholder="박스#" title="박스번호 자동 적용 (Tab/blur) — 작업자 핵심 입력 (v3.2.17)" style="width:96px; height:38px; font-size:18px; font-weight:800; padding:4px 8px; text-align:center; border:3px solid var(--gold); border-radius:8px; background:#fff7e6; color:var(--navy); box-shadow:0 2px 6px rgba(201,151,58,0.25); font-family:ui-monospace,monospace;" /></span></label>`
+    +     t50KindButtonsHtml(gk)
     +     `<span style="font-size:10px; color:#888; padding-left:4px;" title="Tab/blur 자동 적용 — 버튼 안 누르고 칸 빠져나가면 즉시 그룹 전체에 반영">⏎ 자동</span>`
     +   `</span>`
     +   `<span style="margin-left:auto; font-size:11px; color:var(--navy); display:inline-flex; gap:10px; align-items:center; flex-wrap:wrap;">`
@@ -5242,6 +5257,7 @@ function buildGroupHeader(gk, ordered) {
   // 일괄 적용 핸들러 (헤더 클릭과 충돌 방지)
   const bulkWrap = htr.querySelector('.grp-bulk-wrap');
   if (bulkWrap) bulkWrap.addEventListener('click', e => e.stopPropagation());
+  htr.querySelectorAll('.t50-kind-btn').forEach(b => b.addEventListener('click', e => { e.stopPropagation(); t50SetOrderKind(gk, b.dataset.kind); }));   // [T-0050]
 
   // v3.0.7 [Phase B.2]: 한 번에 모든 필드 일괄 적용 (영문명·재질·HS·FTA·박스)
   const descInp = htr.querySelector('.grp-desc-input');
@@ -6463,13 +6479,52 @@ function recalculate() {
   }
 }
 
+// ========== [v3.2.259 T-0050] 포장 종류 — 박스번호 접두어 P(파레트) · M(마대) · 없음(박스) ==========
+//   번호는 종류별로 따로 센다(박스 1~ · P1~ · M1~). 화면 박스 키 = 접두어 + 번호('1' · 'P1' · 'M2'). Boxes.박스순번 = 번호(숫자) · Boxes.포장종류 = 파레트/마대(빈 값 = 박스).
+//   숫자만 있는 값은 기존 경로 그대로(같은 결과).
+const T50_KINDS = [{ p: '', ko: '박스', cn: '纸箱', field: '' }, { p: 'P', ko: '파레트', cn: '托盘', field: '파레트' }, { p: 'M', ko: '마대', cn: '编织袋', field: '마대' }];
+function t50KindOf(key) { const m = /^\s*([PpMm])/.exec(String(key == null ? '' : key)); return m ? m[1].toUpperCase() : ''; }
+function t50KindInfo(k) { return T50_KINDS.find(x => x.p === k) || T50_KINDS[0]; }
+function t50KindOfField(v) { const s = String(v == null ? '' : v).trim(); const x = T50_KINDS.find(k => k.field && k.field === s); return x ? x.p : ''; }
+function t50Seq(key) { return parseInt(String(key).replace(/^\s*[PpMm]/, ''), 10); }
+function t50StripKind(s) { const k = t50KindOf(s); return k ? String(s).replace(new RegExp(k, 'gi'), '').trim() : String(s == null ? '' : s).trim(); }
+// 정렬 — 박스 → 파레트 → 마대, 종류 안은 번호. 둘 다 박스(숫자)면 기존 비교(parseInt 차) 그대로.
+function t50BoxKeyCmp(a, b) {
+  const ka = t50KindOf(a), kb = t50KindOf(b);
+  if (!ka && !kb) return parseInt(a) - parseInt(b);
+  const d = T50_KINDS.findIndex(x => x.p === ka) - T50_KINDS.findIndex(x => x.p === kb);
+  return d || (t50Seq(a) - t50Seq(b));
+}
+// Boxes 레코드 → 화면 박스 키
+function t50KeyOfRecord(bf) { const s = String((bf || {})['박스순번'] || ''); return s ? t50KindOfField((bf || {})['포장종류']) + s : ''; }
+// 주문(그룹) 안 포장 종류 — 박스번호가 있는 제품만. 2개 이상 = 섞임.
+function t50OrderKinds(gk) {
+  const ks = new Set();
+  (state.products || []).forEach(p => { const f = p.fields || {}; if (groupKeyOf(f['상품ID']) !== gk) return; const raw = String(f['박스번호'] || '').trim(); if (raw && parseBoxNumbers(raw).length) ks.add(t50KindOf(raw)); });
+  return ks;
+}
+function t50MixedOrders() {
+  const gks = [...new Set((state.products || []).map(p => groupKeyOf(((p.fields || {})['상품ID']))))];
+  return gks.filter(gk => t50OrderKinds(gk).size > 1);
+}
+function t50MixedBlock(where) {   // 섞인 주문이 있으면 경고하고 true(= 저장하지 않음)
+  const mx = t50MixedOrders();
+  if (!mx.length) return false;
+  const msg = `한 주문 안에 박스 · 파레트 · 마대가 섞여 있습니다 — 저장하지 않았습니다.\n주문: ${mx.join(', ')}\n주문 머리줄의 포장 버튼으로 한 종류로 맞춘 뒤 다시 저장하세요.`;
+  if (typeof toastWarn === 'function') toastWarn(msg, { title: '⛔ 포장 종류 섞임' + (where ? ' · ' + where : ''), duration: 10000 });
+  try { log('⛔ ' + msg.replace(/\n/g, ' '), 'err'); } catch (e) {}
+  return true;
+}
+
 // ========== 박스 번호 파서 ==========
 // "1" → ["1"]
 // "1-3" → ["1","2","3"]
 // "1,2,5" → ["1","2","5"]
 // 빈 값 → []
+// [T-0050] "P1" → ["P1"] · "P1-2" → ["P1","P2"] · "M1,3"(= "M1,M3") → ["M1","M3"]. 접두어 없는 값은 아래 기존 경로 그대로.
 function parseBoxNumbers(s) {
   if (!s) return [];
+  { const _k = t50KindOf(s); if (_k) return parseBoxNumbers(t50StripKind(s)).map(n => _k + n); }
   const parts = s.split(',').map(x => x.trim()).filter(Boolean);
   const result = [];
   for (const part of parts) {
@@ -6487,13 +6542,19 @@ function parseBoxNumbers(s) {
 
 // ===== 그룹 헤더 박스번호 요약/일괄 (표시·입력 보조 — 저장은 기존 박스번호 input 경로 그대로) =====
 function summarizeBoxNumbers(values) {
-  const nums = new Set();
+  // [T-0050] 종류별(박스 · 파레트 · 마대)로 따로 요약. 박스(숫자)만 있으면 기존 문구 그대로.
+  const byKind = { '': new Set(), P: new Set(), M: new Set() };
   (values || []).forEach(v => {
-    parseBoxNumbers(v).forEach(n => { const i = parseInt(n, 10); if (!isNaN(i)) nums.add(i); });
+    parseBoxNumbers(v).forEach(n => { const i = t50Seq(n); if (!isNaN(i)) byKind[t50KindOf(n)].add(i); });
   });
-  if (!nums.size) return '';                 // 비었거나 숫자 없음 → 표시 안 함
-  const arr = [...nums].sort((a, b) => a - b);
-  return arr[0] === arr[arr.length - 1] ? `박스 ${arr[0]}` : `박스 ${arr[0]}-${arr[arr.length - 1]}`;
+  const out = [];
+  T50_KINDS.forEach(k => {
+    const nums = byKind[k.p];
+    if (!nums.size) return;                  // 비었거나 숫자 없음 → 표시 안 함
+    const arr = [...nums].sort((a, b) => a - b);
+    out.push(arr[0] === arr[arr.length - 1] ? `${k.ko} ${k.p}${arr[0]}` : `${k.ko} ${k.p}${arr[0]}-${k.p}${arr[arr.length - 1]}`);
+  });
+  return out.join(' · ');
 }
 function _grpSel(gk) { return (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(gk) : gk; }
 // [v3.2.114] 수량 편집 → 그룹 헤더 "제품 N건·총수량 X" 즉시 재렌더(라이브). DOM 행 합산(편집값 반영).
@@ -6557,11 +6618,12 @@ async function splitProductRow(pid) {
   const f = p.fields || {};
   const sid = String(f['상품ID'] || '');
   const origBoxRaw = String(f['박스번호'] || '').trim();
-  const origNums = parseBoxNumbers(origBoxRaw).map(n => parseInt(n, 10)).filter(n => !isNaN(n));
+  const _bk = t50KindOf(origBoxRaw);   // [T-0050] 파레트 · 마대 = 같은 접두어로 나눔(숫자만 = 기존 그대로)
+  const origNums = parseBoxNumbers(origBoxRaw).map(n => t50Seq(n)).filter(n => !isNaN(n));
   if (origNums.length < 2) { toastWarn && toastWarn(`박스가 2개 이상이어야 분할 가능합니다 (현재: ${origBoxRaw || '없음'})`); return; }
   const newBoxIn = prompt(`[박스별 나누기] ${f['Description'] || sid}\n현재 박스: ${origNums.join(', ')}\n\n새 행으로 분리할 박스번호 — 범위면 박스마다 1개 행 생성.\n예: 33-39 또는 33~39 → 7개 행(33·34·…·39 각 1개), 33 → 1개. 나머지는 원본에 남습니다.`, '');
   if (newBoxIn === null) return;
-  const newNums = parseBoxNumbers(String(newBoxIn).replace(/~/g, '-')).map(n => parseInt(n, 10)).filter(n => !isNaN(n)); // [v3.2.169] ~ → - (사장 표기 지원)
+  const newNums = parseBoxNumbers(String(newBoxIn).replace(/~/g, '-')).map(n => t50Seq(n)).filter(n => !isNaN(n)); // [v3.2.169] ~ → - (사장 표기 지원) · [T-0050] 접두어는 원본 종류로
   if (!newNums.length) { alert('박스번호 형식 오류 (예: 33 / 33-39 / 33~39 / 33,34)'); return; }
   const origSet = new Set(origNums), newSet = new Set(newNums);
   const outside = newNums.filter(n => !origSet.has(n));
@@ -6587,10 +6649,10 @@ async function splitProductRow(pid) {
       '상품ID': childSid, 'Order': Array.isArray(f['Order']) ? f['Order'] : [],
       'Description': f['Description'] || '', '통관품명_영문': f['통관품명_영문'] || f['Description'] || '',
       '통관품명_한글': f['통관품명_한글'] || '', 'Material': f['Material'] || '', 'HS코드': f['HS코드'] || '',
-      '적용FTA': f['적용FTA'] || '없음', '박스번호': String(bx), '수량': 0,   // ★단일 박스 + 수량 0(직원 입력)
+      '적용FTA': f['적용FTA'] || '없음', '박스번호': _bk + String(bx), '수량': 0,   // ★단일 박스 + 수량 0(직원 입력) · [T-0050] 접두어 유지
       '단가CNY': unitCny, '합계CNY': 0,
       '단가USD': _rate ? unitCny * _rate : 0, '합계USD': 0,
-      '관세사메모': `수동분할 (원본 ${sid}, 박스 ${bx})`,
+      '관세사메모': `수동분할 (원본 ${sid}, 박스 ${_bk}${bx})`,
     };
     if (f['제품링크']) cf['제품링크'] = f['제품링크'];
     if (f['이미지URL']) cf['이미지URL'] = f['이미지URL'];
@@ -6614,7 +6676,7 @@ async function splitProductRow(pid) {
     return;
   }
   // child 생성 성공 → 원본 갱신(남는 박스만, ★수량 유지) + 즉시 PATCH
-  f['박스번호'] = _boxNumsToStr(remainNums);
+  f['박스번호'] = _bk + _boxNumsToStr(remainNums);
   try {
     await api('PATCH', `/${TABLES.Products}/${pid}`, { fields: { '박스번호': f['박스번호'] }, typecast: true });
     if (state._prodBaseline) state._prodBaseline[pid] = _prodFingerprint(f);
@@ -6698,9 +6760,10 @@ async function permanentDeleteProduct(pid) {
     const parent = state.products.find(x => String((x.fields || {})['상품ID']) === parentSid && !x._isNew);
     if (parent) {
       const pf = parent.fields;
-      const pb = new Set(parseBoxNumbers(pf['박스번호'] || '').map(n => parseInt(n, 10)).filter(n => !isNaN(n)));
-      parseBoxNumbers(f['박스번호'] || '').forEach(n => { const i = parseInt(n, 10); if (!isNaN(i)) pb.add(i); });
-      const newBox = _boxNumsToStr([...pb]);
+      const _pk = t50KindOf(pf['박스번호'] || '') || t50KindOf(f['박스번호'] || '');   // [T-0050] 부모 종류(같은 주문 = 같은 종류)
+      const pb = new Set(parseBoxNumbers(pf['박스번호'] || '').map(n => t50Seq(n)).filter(n => !isNaN(n)));
+      parseBoxNumbers(f['박스번호'] || '').forEach(n => { const i = t50Seq(n); if (!isNaN(i)) pb.add(i); });
+      const _nb = _boxNumsToStr([...pb]); const newBox = _nb ? _pk + _nb : '';
       if (newBox !== String(pf['박스번호'] || '')) {
         try {
           await api('PATCH', `/${TABLES.Products}/${parent.id}`, { fields: { '박스번호': newBox }, typecast: true });
@@ -6806,6 +6869,48 @@ function updateGroupBoxSummary(gk) {
     span.textContent = txt || '박스 미지정';
     span.style.color = txt ? 'var(--navy)' : '#bbb';
   }
+  t50RefreshKindUi(gk);   // [T-0050] 포장 버튼 · 접두어 · 섞임 경고
+}
+// ===== [v3.2.259 T-0050] 주문 포장 종류 [박스 | 파레트 | 마대] — 번호는 숫자만, 접두어는 버튼으로 =====
+function t50CurKind(gk) {   // 주문의 현재 종류: 박스번호 있는 제품의 종류(하나) · 없으면 직원이 누른 버튼 · 섞임 = null
+  const ks = t50OrderKinds(gk);
+  if (ks.size > 1) return null;
+  if (ks.size === 1) return [...ks][0];
+  return ((state._t50Kind || {})[gk]) || '';
+}
+function t50KindBtnStyle(on) { return `border:0; padding:5px 10px; font-size:12px; cursor:pointer; min-height:30px; ${on ? 'background:#1A3358; color:#fff; font-weight:700;' : 'background:#fff; color:var(--navy);'}`; }
+function t50KindButtonsHtml(gk) {
+  const cur = t50CurKind(gk);
+  return `<span class="t50-kind" role="group" aria-label="주문 ${escAttr(gk)} 포장" style="display:inline-flex; border:1.5px solid var(--gold); border-radius:999px; overflow:hidden; align-self:flex-end;">`
+    + T50_KINDS.map((k, i) => `<button type="button" class="t50-kind-btn" data-kind="${k.p}" aria-pressed="${cur === k.p}" style="${t50KindBtnStyle(cur === k.p)}${i ? ' border-left:1px solid #ead7b4;' : ''}">${k.ko}</button>`).join('')
+    + `</span><span class="t50-kind-warn" style="font-size:11px; font-weight:700; color:#c0392b; align-self:flex-end;">${cur === null ? '⚠ 포장 섞임 — 저장 안 됨' : ''}</span>`;
+}
+function t50RefreshKindUi(gk) {
+  const hdr = document.querySelector(`#productsBody tr[data-group-header="${_grpSel(gk)}"]`);
+  if (!hdr) return;
+  const cur = t50CurKind(gk);
+  hdr.querySelectorAll('.t50-kind-btn').forEach((b, i) => { const on = cur === b.dataset.kind; b.setAttribute('aria-pressed', String(on)); b.style.cssText = t50KindBtnStyle(on) + (i ? ' border-left:1px solid #ead7b4;' : ''); });
+  const pre = hdr.querySelector('.t50-kind-pre'); if (pre) pre.textContent = cur ? cur : '';
+  const w = hdr.querySelector('.t50-kind-warn'); if (w) w.textContent = cur === null ? '⚠ 포장 섞임 — 저장 안 됨' : '';
+}
+// 버튼 = 그 주문 제품의 박스번호 접두어를 한꺼번에 바꿈(번호는 그대로) → 기존 입력 경로(input 이벤트 · 박스 다시 그림 · 자동 저장) 그대로.
+function t50SetOrderKind(gk, k) {
+  if (typeof boxInputsEnabled === 'function' && !boxInputsEnabled()) return;   // 테이프 색상 전 = 박스 입력 잠금과 같음
+  state._t50Kind = state._t50Kind || {}; state._t50Kind[gk] = k;
+  const pids = [];
+  document.querySelectorAll(`#productsBody tr[data-group="${_grpSel(gk)}"]`).forEach(r => {
+    const inp = r.querySelector('input[data-field="박스번호"]');
+    if (!inp) return;
+    const raw = String(inp.value || '').trim();
+    if (!raw) return;
+    const nv = k + t50StripKind(raw);
+    if (nv === raw) return;
+    inp.value = nv; inp.dispatchEvent(new Event('input', { bubbles: true }));
+    const pid = r.dataset.recordId;
+    if (pid) { clearTimeout(_boxTimers[pid]); delete _boxTimers[pid]; pids.push(pid); }
+  });
+  updateGroupBoxSummary(gk);
+  if (pids.length) autoSaveBox(pids);
 }
 // 일괄: 그룹 제품들의 박스번호 input을 같은 값으로 채우고 기존 input 핸들러를 태움
 //  → f['박스번호'] 갱신 + renderBoxes + 저장(saveAll)까지 기존 경로 그대로. 자동증가 없음(작업자 입력값).
@@ -6838,12 +6943,16 @@ async function upsertBoxesByShipment(boxRecords) {
   const shipName = state.shipment.fields['사서함'] || '';
   // 1. 현 Shipment 링크 박스 전수 조회
   let existing = [];
+  const _exUrl = `/${TABLES.Boxes}?filterByFormula=${encodeURIComponent(`SEARCH('${shipName}',ARRAYJOIN({Shipment}))`)}&fields[]=박스순번&fields[]=박스번호&fields[]=무게KG&fields[]=부피CBM&fields[]=CostItems`;
   try {
-    existing = await apiPaged(`/${TABLES.Boxes}?filterByFormula=${encodeURIComponent(`SEARCH('${shipName}',ARRAYJOIN({Shipment}))`)}&fields[]=박스순번&fields[]=박스번호&fields[]=무게KG&fields[]=부피CBM&fields[]=CostItems`);
+    // [T-0050] 포장종류 함께 조회(파레트 1 ≠ 박스 1). 필드가 아직 없으면(스키마 추가 전) 기존 조회 그대로 = 전부 박스.
+    try { existing = await apiPaged(_exUrl + '&fields[]=' + encodeURIComponent('포장종류')); }
+    catch (e0) { existing = await apiPaged(_exUrl); }
   } catch (e) { console.warn('[박스 upsert] 기존 조회 실패 — 생성 위주 진행:', e.message); }
-  // 2. 순번별 기존 그룹 (중복 대비 배열)
+  // 2. 순번별 기존 그룹 (중복 대비 배열) — [T-0050] 키 = 포장 접두어 + 순번(박스 = 순번 그대로)
+  const _keyOf = fl => { const s = parseInt((fl || {})['박스순번']); return isNaN(s) ? null : t50KindOfField((fl || {})['포장종류']) + s; };
   const bySeq = {};
-  existing.forEach(r => { const s = parseInt((r.fields || {})['박스순번']); if (!isNaN(s)) (bySeq[s] = bySeq[s] || []).push(r); });
+  existing.forEach(r => { const s = _keyOf(r.fields); if (s !== null) (bySeq[s] = bySeq[s] || []).push(r); });
   // 보존 우선순위: 현이름 키 일치 > 데이터(무게>0 or CostItems) 있음 > 첫번째
   const pickKeep = (group, seq) => group.find(r => (r.fields || {})['박스번호'] === `${shipName}-${seq}`)
     || group.find(r => (parseFloat((r.fields || {})['무게KG']) || 0) > 0 || (((r.fields || {})['CostItems'] || []).length))
@@ -6852,7 +6961,7 @@ async function upsertBoxesByShipment(boxRecords) {
   const toPatch = [], toCreate = [], toDelete = [];
   // 3. 화면 박스 → PATCH(기존)/CREATE(신규), 같은 순번 중복분 삭제 예약
   boxRecords.forEach(rec => {
-    const seq = parseInt(rec.fields['박스순번']);
+    const seq = _keyOf(rec.fields);
     wantSeqs.add(seq);
     const group = bySeq[seq] || [];
     if (group.length) {
@@ -6864,7 +6973,7 @@ async function upsertBoxesByShipment(boxRecords) {
     }
   });
   // 4. 현재 순번에 없는 기존 레코드 삭제(고아/감소분)
-  existing.forEach(r => { const s = parseInt((r.fields || {})['박스순번']); if (!wantSeqs.has(s)) toDelete.push(r.id); });
+  existing.forEach(r => { const s = _keyOf(r.fields); if (!wantSeqs.has(s)) toDelete.push(r.id); });
   // 5. 실행 (10개씩 배치). 삭제 id는 patch 대상과 절대 겹치지 않게 가드.
   const patchIds = new Set(toPatch.map(p => p.id));
   const delIds = [...new Set(toDelete)].filter(id => !patchIds.has(id));
@@ -6878,22 +6987,16 @@ async function upsertBoxesByShipment(boxRecords) {
 async function saveBoxesTableAuto() {
   if (!state.shipment) return;
   const shipmentName = state.shipment.fields['사서함'];
-  const boxNums = Object.keys(state.boxes || {}).sort((a, b) => parseInt(a) - parseInt(b));
+  const boxNums = Object.keys(state.boxes || {}).sort(t50BoxKeyCmp);
   if (!boxNums.length) return;
-  const boxRecords = boxNums.map(bn => {
-    const b = state.boxes[bn] || {};
-    return { fields: {
-      '박스번호': `${shipmentName}-${bn}`, 'Shipment': [state.shipment.id], '박스순번': parseInt(bn),
-      '무게KG': parseFloat(b.kg) || 0, '부피CBM': parseFloat(b.cbm) || 0,
-      '가로cm': parseFloat(b.w) || 0, '세로cm': parseFloat(b.h) || 0, '높이cm': parseFloat(b.d) || 0,
-      '배송방식': b.shipType || '화물',
-    } };
-  });
+  t50ApplyShipToBoxes();   // [T-0050]
+  const boxRecords = boxNums.map(bn => ({ fields: t50BoxRecordFields(bn, state.boxes[bn] || {}, shipmentName) }));
   await upsertBoxesByShipment(boxRecords);   // [B v3.2.64] (Shipment,순번) 안정키 — 이름 변경 중복/고아 방지
 }
 // 박스번호만 자동 저장: 해당 제품 Products.박스번호 PATCH(다른 필드 안 건드림) + Boxes 자동생성 1회
 async function autoSaveBox(productIds) {
   if (!Array.isArray(productIds) || !productIds.length) return;
+  if (t50MixedBlock('박스 자동 저장')) { productIds.forEach(pid => setBoxStatus(pid, 'error', '포장 종류 섞임')); return; }   // [T-0050]
   productIds.forEach(pid => setBoxStatus(pid, 'saving'));
   try {
     for (const pid of productIds) {
@@ -7011,6 +7114,7 @@ async function _signalStaffDone() {
 }
 
 function applyGroupBox(gk, value) {
+  { const _k = t50CurKind(gk); if (_k && !t50KindOf(value)) value = _k + t50StripKind(value); }   // [T-0050] 파레트 · 마대 주문 = 숫자 앞에 P · M
   const sel = _grpSel(gk);
   const rows = document.querySelectorAll(`#productsBody tr[data-group="${sel}"]`);
   const pids = [];
@@ -7086,7 +7190,7 @@ function applyBoxInputLock() {
   // 박스 치수 (§ boxTable) — cbm은 항상 readonly(자동)이라 제외
   document.querySelectorAll('#boxBody input[data-box]:not([data-field="cbm"]), #boxBody select[data-box]').forEach(el => { el.disabled = !enabled; });
   // [L-v4 보정] 테이프 미선택 시 상품 입력칸(§1 productsBody) + 박스번호/그룹 박스 입력 전부 잠금 (단일 게이트).
-  document.querySelectorAll('#productsBody input, #productsBody select, #productsBody textarea, input[data-field="박스번호"], .grp-box-input').forEach(el => {
+  document.querySelectorAll('#productsBody input, #productsBody select, #productsBody textarea, input[data-field="박스번호"], .grp-box-input, .t50-kind-btn').forEach(el => {   // [T-0050] 포장 버튼도 같은 잠금
     el.disabled = !enabled;
     if (!enabled) { if (el.dataset._title == null) el.dataset._title = el.title || ''; el.title = '테이프 색상을 먼저 선택하세요'; el.style.opacity = '0.5'; }
     else { if (el.dataset._title != null) el.title = el.dataset._title; el.style.opacity = ''; }
@@ -8217,8 +8321,9 @@ function renderBoxes() {
     }
   });
   state.boxes = boxMap;
+  t50ApplyShipToBoxes();   // [T-0050] 사서함 배송방식 → 모든 박스(박스마다 다른 값이 저장된 사서함은 건드리지 않음)
 
-  const sortedNums = Object.keys(boxMap).sort((a,b) => parseInt(a) - parseInt(b));
+  const sortedNums = Object.keys(boxMap).sort(t50BoxKeyCmp);
   const shipmentName = state.shipment ? state.shipment.fields['사서함'] : 'AP';
 
   const tbody = document.getElementById('boxBody');
@@ -8226,6 +8331,7 @@ function renderBoxes() {
 
   if (sortedNums.length === 0) {
     tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:20px; color:var(--text-dim);">${t('box.no_boxes')}</td></tr>`;
+    t50RenderShipNote();
     document.getElementById('totalCbm').textContent = '0 CBM';
     document.getElementById('totalKg').textContent = '0 kg';
     _updBoxSummary(0, 0);
@@ -8243,20 +8349,12 @@ function renderBoxes() {
 
     const tr = document.createElement('tr');
     // v3.0.0: 컬럼 순서 변경 (배송 → 무게 → 가로/세로/높이 → CBM 자동) + CBM readonly
+    // [T-0050] 줄마다 있던 「배송」 칸 제거(국내 배송 = 사서함 1회 선택) · 「포장」 표시 칸 추가
+    const _ki = t50KindInfo(t50KindOf(bn));
     tr.innerHTML = `
       <td><strong>${shipmentName}-${bn}</strong></td>
+      <td><span class="t50-kind-tag" style="display:inline-block; font-size:11px; font-weight:700; border-radius:999px; padding:2px 8px; white-space:nowrap; ${_ki.p === 'P' ? 'background:#fff1dc; color:#8a5a00;' : (_ki.p === 'M' ? 'background:#e6f4ec; color:#1f7a4d;' : 'background:#eef2f8; color:#1A3358;')}">${_ki.ko}</span></td>
       <td style="font-size:12px; color:var(--text-dim);">${productNames}</td>
-      <td>
-        <!-- v3.2.14 #66: 박스 배송방식 기본값 = Shipment.배송방식 (택배/화물). 작업자가 안 바꾸면 그 값 유지 -->
-        <select data-box="${bn}" data-field="shipType" style="width:80px;">
-          ${(() => {
-            const shipDefault = (state.shipment && state.shipment.fields && state.shipment.fields['배송방식']) || '화물';
-            const cur = box.shipType || shipDefault;   // 박스에 명시값 있으면 그거, 없으면 사서함 기본값
-            return `<option value="화물"${cur==='화물'?' selected':''}>${t('ship.cargo')}</option>
-                    <option value="택배"${cur==='택배'?' selected':''}>${t('ship.parcel')}</option>`;
-          })()}
-        </select>
-      </td>
       <!-- v3.1.1 (2026-05-30): focus 시 0/0.0이면 자동 비우기, 그 외엔 select-all (UI 버그 — "22" 누르면 220 되는 문제) -->
       <td class="num"><input type="text" inputmode="decimal" data-box="${bn}" data-field="kg" value="${box.kg ?? ''}" placeholder="30" style="width:70px; text-align:right;" onfocus="zeroOrSelect(this)" /></td>
       <td class="num"><input type="text" inputmode="decimal" data-box="${bn}" data-field="w" value="${box.w ?? ''}" placeholder="57" style="width:70px; text-align:right;" onfocus="zeroOrSelect(this)" /></td>
@@ -8299,22 +8397,8 @@ function renderBoxes() {
         }
       });
     });
-    // 배송방식 select
-    const shipSel = tr.querySelector('select[data-box][data-field="shipType"]');
-    if (shipSel) {
-      shipSel.addEventListener('change', () => {
-        const bn2 = shipSel.dataset.box;
-        if (!state.boxes[bn2]) state.boxes[bn2] = { num: bn2, products: [] };
-        state.boxes[bn2].shipType = shipSel.value;
-        if (typeof _markBoxDirty === "function") _markBoxDirty();
-        renderOverhead();
-        refreshAll();
-        // F §11/§12: 배송방식 변경 시 견적/해상운임 동기화
-        if (typeof recalcShippingMatrix === 'function' && document.getElementById('shippingMatrixBody')) recalcShippingMatrix();
-        if (typeof autoFillSeaFreight === 'function') autoFillSeaFreight();
-      });
-    }
   });
+  t50RenderShipNote();
 
   document.getElementById('totalCbm').textContent = fmtCBM(totalCbm) + ' CBM';
   document.getElementById('totalKg').textContent = totalKg.toFixed(1) + ' kg';
@@ -8377,6 +8461,43 @@ function getBoxCount() {
 function normalizeShipType(v) {
   if (v === '택배' || v === 'parcel') return '택배';
   return '화물';  // 화물 / cargo / 빈값 → 화물 (기본)
+}
+// [v3.2.259 T-0050] 국내 배송 = 사서함 1회 선택(Shipments.배송방식) → 모든 박스 배송방식에 같은 값.
+//   박스 값은 기존 규칙(normalizeShipType) 그대로: 택배 → 택배 · 화물 · 밀크런 → 화물(밀크런 사서함 박스는 지금도 화물로 저장됨).
+//   박스마다 다른 값이 이미 저장된 사서함(state._t50ShipMixed)은 자동으로 바꾸지 않는다(경고만 · 직원이 다시 고르면 확인 뒤 바꿈).
+function t50ShipVal() { const m = getShipMethod(); return m ? normalizeShipType(m) : ''; }
+function t50ApplyShipToBoxes() {
+  if (state._t50ShipMixed) return 0;
+  const v = t50ShipVal();
+  if (!v) return 0;
+  let n = 0;
+  Object.values(state.boxes || {}).forEach(b => { if (b && b.shipType !== v) { b.shipType = v; n++; } });
+  return n;
+}
+function t50RenderShipNote() {
+  const el = document.getElementById('t50ShipNote');
+  if (!el) return;
+  const m = getShipMethod();
+  if (state._t50ShipMixed) {
+    const cnt = {}; Object.values(state.boxes || {}).forEach(b => { const v = (b && b.shipType) || '화물'; cnt[v] = (cnt[v] || 0) + 1; });
+    el.style.color = '#c0392b';
+    el.textContent = `⚠ 이 사서함은 박스마다 다른 배송방식이 저장돼 있습니다(${Object.keys(cnt).map(k => k + ' ' + cnt[k]).join(' · ')}) — 자동으로 바꾸지 않습니다. 「4. 배송방식 선택」에서 다시 고르면 모든 박스를 그 값으로 바꿀지 묻습니다.`;
+    return;
+  }
+  el.style.color = '#1B5E9A';
+  el.textContent = m ? `🚚 국내 배송: ${m} — 모든 박스에 같은 값으로 저장됩니다(줄별 배송 칸 없음).` : '🚚 국내 배송: 미선택 — 「4. 배송방식 선택」에서 사서함에 한 번 고르세요.';
+}
+// Boxes 저장 필드(자동 저장 · 전체 저장 공용). 박스(숫자) = 기존 필드 그대로 · 파레트 · 마대 = 박스순번 숫자 + 포장종류.
+function t50BoxRecordFields(bn, b, shipmentName) {
+  const k = t50KindOf(bn);
+  const f = {
+    '박스번호': `${shipmentName}-${bn}`, 'Shipment': [state.shipment.id], '박스순번': k ? t50Seq(bn) : parseInt(bn),
+    '무게KG': parseFloat(b.kg) || 0, '부피CBM': parseFloat(b.cbm) || 0,
+    '가로cm': parseFloat(b.w) || 0, '세로cm': parseFloat(b.h) || 0, '높이cm': parseFloat(b.d) || 0,
+    '배송방식': b.shipType || '화물',
+  };
+  if (k) f['포장종류'] = t50KindInfo(k).field;
+  return f;
 }
 // [v3.2.233] ★통관트랙 판정 단일소스 — Shipments.통관트랙='전자상거래'만 전자상거래(관세사 라인 완전 배제).
 //   빈값·'무역'·미상 → false(무역, 안전측). 서버(agent.js)는 sf['통관트랙']==='전자상거래' 인라인(문자열 동일).
@@ -8583,7 +8704,7 @@ function buildCustomerUrlPayload() {
     };
   });
 
-  const boxNums = Object.keys(state.boxes || {}).sort((a, b) => parseInt(a) - parseInt(b));
+  const boxNums = Object.keys(state.boxes || {}).sort(t50BoxKeyCmp);
   const boxes = boxNums.map(bn => {
     const b = state.boxes[bn] || {};
     return {
@@ -8946,7 +9067,8 @@ function printBoxLabels() {
   }
 
   const shipmentName = state.shipment.fields['사서함'] || '';
-  const boxNumbers = Object.keys(state.boxes).map(n => parseInt(n)).sort((a,b) => a - b);
+  // [T-0050] 파레트 · 마대 = 이름 그대로(P1 · M1). 박스(숫자)는 기존과 같이 숫자로.
+  const boxNumbers = Object.keys(state.boxes).sort(t50BoxKeyCmp).map(n => t50KindOf(n) ? n : parseInt(n));
 
   if (boxNumbers.length === 0) {
     toastWarn('박스 정보가 없습니다.', {
@@ -11738,6 +11860,7 @@ async function fetchOfficialRates(forceOverwrite) {
 
 // ========== 저장 ==========
 async function saveAll(skipReload) {
+  if (state.shipment && t50MixedBlock('저장')) return false;   // [v3.2.259 T-0050] 한 주문 안 박스 · 파레트 · 마대 섞임 = 경고 · 저장 0
   // [v3.2.114] ★stale-overwrite 가드 — 로드 이후 타 세션이 통관/청구 필드(수량·적용FTA·박스번호·단가USD·합계CNY·영문명·재질·HS)를 바꿨으면
   //   옛 스냅샷으로 덮어쓰지 않도록 저장 차단. 수동 저장(!skipReload)에만 적용(자동저장은 가드 생략).
   if (!skipReload && state.shipment && state._prodBaseline && Object.keys(state._prodBaseline).some(k => !k.endsWith('_sid'))) {
@@ -11764,7 +11887,7 @@ async function saveAll(skipReload) {
       const _incomplete = _bn.filter(bn => {
         const b = state.boxes[bn] || {};
         return !(parseFloat(b.kg) > 0) || !(parseFloat(b.cbm) > 0);
-      }).sort((a, b) => parseInt(a) - parseInt(b));
+      }).sort(t50BoxKeyCmp);
       if (_incomplete.length) {
         const _list = _incomplete.slice(0, 25).join(', ') + (_incomplete.length > 25 ? ' …' : '');
         if (!confirm(`⚠ 다음 박스의 무게 또는 CBM(가로·세로·높이)이 비어 있습니다.\n이대로 저장하면 0으로 기록됩니다(데이터 유실):\n\n박스 ${_list}\n(총 ${_incomplete.length}개)\n\n해당 박스의 무게·치수를 입력한 뒤 저장을 권장합니다.\n그래도 저장하시겠습니까?`)) {
@@ -12119,25 +12242,11 @@ async function saveAll(skipReload) {
     // 5. Boxes upsert (사용자 입력한 CBM/KG/치수)
     _saveStep = '박스(Boxes)';
     const shipmentName = state.shipment.fields['사서함'];
-    const boxNums = Object.keys(state.boxes).sort((a,b) => parseInt(a) - parseInt(b));
+    const boxNums = Object.keys(state.boxes).sort(t50BoxKeyCmp);
     if (boxNums.length) {
       log(`Boxes 저장 ${boxNums.length}건...`, 'dim');
-      const boxRecords = boxNums.map(bn => {
-        const b = state.boxes[bn];
-        return {
-          fields: {
-            '박스번호': `${shipmentName}-${bn}`,
-            'Shipment': [state.shipment.id],
-            '박스순번': parseInt(bn),
-            '무게KG': parseFloat(b.kg) || 0,
-            '부피CBM': parseFloat(b.cbm) || 0,
-            '가로cm': parseFloat(b.w) || 0,
-            '세로cm': parseFloat(b.h) || 0,
-            '높이cm': parseFloat(b.d) || 0,
-            '배송방식': b.shipType || '화물'
-          }
-        };
-      });
+      t50ApplyShipToBoxes();   // [T-0050] 사서함 배송방식 → 모든 박스(박스마다 다른 값 저장 사서함 = 그대로)
+      const boxRecords = boxNums.map(bn => ({ fields: t50BoxRecordFields(bn, state.boxes[bn], shipmentName) }));
       const _bx = await upsertBoxesByShipment(boxRecords);   // [B v3.2.64] (Shipment,순번) 안정키 — 이름 변경 중복/고아 방지·자가정리
       log(`✓ Boxes 저장됨 (갱신 ${_bx.patched}·생성 ${_bx.created}·정리 ${_bx.deleted})`, 'ok');
     }
@@ -13735,7 +13844,7 @@ async function downloadInvoiceExcel(opts) {
     const _pkSeqMap = buildDisplaySeqMap(state.products);   // [D v3.2.50] §1 표시번호와 동일한 맵 공유
     let pTotQty = 0, pTotWt = 0, pTotGw = 0, pTotCbm = 0, ctns = 0;
     const packImgJobs = [];  // H3: {url, rowNumber} — 패킹 PICTURES(F열) 사진 임베드
-    const boxNums = Object.keys(state.boxes || {}).sort((a, b) => parseInt(a) - parseInt(b));
+    const boxNums = Object.keys(state.boxes || {}).sort(t50BoxKeyCmp);   // [T-0050] 박스 → P → M
     const firstDataRow = pkHead.number + 1;
     boxNums.forEach(bn => {
       const box = state.boxes[bn] || {};
@@ -15271,7 +15380,7 @@ function recalcShippingMatrix() {
   const tbody = document.getElementById('shippingMatrixBody');
   const totalEl = document.getElementById('shippingMatrixTotal');
   const noteEl = document.getElementById('shippingMatrixNote');
-  const boxNums = Object.keys(state.boxes || {}).sort((a,b) => parseInt(a)-parseInt(b));
+  const boxNums = Object.keys(state.boxes || {}).sort(t50BoxKeyCmp);
   if (!boxNums.length) {
     tbody.innerHTML = '<tr><td colspan="6" style="padding:18px; text-align:center; color:#888;">박스 정보 없음 — §5에서 박스를 먼저 추가하세요</td></tr>';
     totalEl.textContent = '₩0'; return;
@@ -17674,6 +17783,11 @@ function onShipMethodChange() {
   const val = sel ? sel.value : '';
   if (!val) return;
   state.shipment.fields['배송방식'] = val;
+  // [v3.2.259 T-0050] 모든 박스 배송방식 = 이 값. 박스마다 다른 값이 저장된 사서함은 직원 확인 뒤에만(취소 = 박스 그대로).
+  let _t50Sync = !state._t50ShipMixed;
+  if (state._t50ShipMixed && Object.keys(state.boxes || {}).length) _t50Sync = confirm(`이 사서함은 박스마다 다른 배송방식이 저장돼 있습니다.\n모든 박스를 「${val}」(박스 값 ${normalizeShipType(val)})로 바꿀까요?\n[취소] = 박스 값은 그대로 두고 사서함 배송방식만 바꿉니다.`);
+  if (_t50Sync) { state._t50ShipMixed = false; t50ApplyShipToBoxes(); }
+  t50RenderShipNote();
   // 전환 동기화 — 다른 방식 슬롯 즉시 초기화
   if (!state.overheadAmounts) state.overheadAmounts = {};
   if (!state.overheadFlags) state.overheadFlags = {};
@@ -17709,7 +17823,14 @@ function onShipMethodChange() {
       await api('PATCH', `/${TABLES.Shipments}/${state.shipment.id}`, {
         fields: { '배송방식': val }, typecast: true,
       });
-      if (statusEl) { statusEl.textContent = '✓ 저장됨 — ' + val; setTimeout(() => { statusEl.textContent = ''; }, 1500); }
+      // [T-0050] 저장된 박스(레코드 있는 것)도 같은 값으로 — 10개씩. 새 박스는 다음 박스 저장 때 같은 값으로 들어감.
+      let _nb = 0;
+      if (_t50Sync && !state._t50ShipMixed) {
+        const _v = normalizeShipType(val);
+        const _ids = [...new Set(Object.values(state.boxes || {}).map(b => b && b.recordId).filter(Boolean))];
+        for (let i = 0; i < _ids.length; i += 10) { await api('PATCH', `/${TABLES.Boxes}`, { records: _ids.slice(i, i + 10).map(id => ({ id, fields: { '배송방식': _v } })), typecast: true }); _nb += Math.min(10, _ids.length - i); }
+      }
+      if (statusEl) { statusEl.textContent = '✓ 저장됨 — ' + val + (_nb ? ` (박스 ${_nb}개 같은 값)` : ''); setTimeout(() => { statusEl.textContent = ''; }, 1500); }
     } catch (e) {
       if (statusEl) statusEl.textContent = '✗ 저장 실패: ' + (e.message || '').substring(0, 60);
     }
@@ -17837,7 +17958,7 @@ function renderParcelInfoSection() {
   const method = (f['배송방식'] || '').trim();
   const mailbox = f['사서함'] || '';
   const boxes = state.boxes || {};
-  const boxNums = Object.keys(boxes).sort((a, b) => parseInt(a) - parseInt(b));
+  const boxNums = Object.keys(boxes).sort((a, b) => parseInt(a) - parseInt(b));   // [T-0050] 그대로 — 보존 함수 getParcelDetailByBox 와 같은 정렬이어야 줄(index)이 맞음
 
   // [L-v4d] 유니패스 배차/발송 통합 블록 — 화물·밀크런일 때만 노출(택배=운송장 그대로)
   const uniWrap = document.getElementById('unipassMergedWrap');
@@ -18166,7 +18287,7 @@ function onParcelInputChange() {
     const tnLegacy = (document.getElementById('parcelTrackingNo') || {}).value || '';
     let tn = tnLegacy;
     if (!tn) {
-      const firstBn = Object.keys(state.boxes || {}).sort((a, b) => parseInt(a) - parseInt(b))[0];
+      const firstBn = Object.keys(state.boxes || {}).sort(t50BoxKeyCmp)[0];
       if (firstBn) tn = (state.boxes[firstBn] && state.boxes[firstBn].송장번호) || '';
     }
     try {
@@ -18901,11 +19022,11 @@ async function fetchDispatchMaster(daysOverride) {
     const rows = await Promise.all(ships.map(async s => {
       const sf = s.fields || {}, mailbox = sf['사서함'] || '';
       let boxes = [];
-      try { boxes = await apiPaged(`/${TABLES.Boxes}?filterByFormula=${encodeURIComponent(`SEARCH('${mailbox}',ARRAYJOIN({Shipment}))`)}&fields[]=박스순번&fields[]=배송방식&fields[]=무게KG&fields[]=부피CBM&fields[]=송장번호&fields[]=가로cm&fields[]=세로cm&fields[]=높이cm`); } catch (e) {}   // [v3.2.192] 치수 [v3.2.199] 배송방식(집계)
-      let kgSum = 0, cbmSum = 0; const seqs = [], trks = []; let _maxCbm = -1, _bigBox = '';   // [v3.2.192] 가장큰박스=부피CBM 최대 박스의 w×h×d
-      boxes.forEach(b => { const bf = b.fields || {}; kgSum += parseFloat(bf['무게KG']) || 0; const _cb = parseFloat(bf['부피CBM']) || 0; cbmSum += _cb; const sq = parseInt(bf['박스순번'], 10); if (!isNaN(sq)) seqs.push(sq); const t = String(bf['송장번호'] || '').trim(); if (t) trks.push(t);
+      try { boxes = await t50FetchBoxes(`/${TABLES.Boxes}?filterByFormula=${encodeURIComponent(`SEARCH('${mailbox}',ARRAYJOIN({Shipment}))`)}&fields[]=박스순번&fields[]=배송방식&fields[]=무게KG&fields[]=부피CBM&fields[]=송장번호&fields[]=가로cm&fields[]=세로cm&fields[]=높이cm`); } catch (e) {}   // [v3.2.192] 치수 [v3.2.199] 배송방식(집계) · [T-0050] 포장종류
+      let kgSum = 0, cbmSum = 0; const seqs = [], trks = [], _t50k = []; let _maxCbm = -1, _bigBox = '';   // [v3.2.192] 가장큰박스=부피CBM 최대 박스의 w×h×d
+      boxes.forEach(b => { const bf = b.fields || {}; kgSum += parseFloat(bf['무게KG']) || 0; const _cb = parseFloat(bf['부피CBM']) || 0; cbmSum += _cb; const sq = parseInt(bf['박스순번'], 10); if (!isNaN(sq)) { seqs.push(sq); _t50k.push(t50KindOfField(bf['포장종류'])); } const t = String(bf['송장번호'] || '').trim(); if (t) trks.push(t);
         if (_cb > _maxCbm) { _maxCbm = _cb; const w = parseFloat(bf['가로cm'])||0, h = parseFloat(bf['세로cm'])||0, d = parseFloat(bf['높이cm'])||0; _bigBox = (w||h||d) ? `${w}×${h}×${d}` : ''; } });
-      seqs.sort((a, b) => a - b);
+      if (!_t50k.some(k => k)) seqs.sort((a, b) => a - b);   // [T-0050] 파레트 · 마대가 있으면 t50MarkRange 가 종류별로 정렬(순서 짝 유지)
       // [v3.2.199] 배송방법 집계 = Boxes.배송방식 + Shipments.배송방식. 화물+택배→혼재 / 화물→화물 / 밀크런→밀크런 / 택배→택배 / 없음→''(—)
       const _mSet = new Set(boxes.map(b => String((b.fields || {})['배송방식'] || '').trim()).filter(Boolean));
       if (String(sf['배송방식'] || '').trim()) _mSet.add(String(sf['배송방식']).trim());
@@ -18932,7 +19053,7 @@ async function fetchDispatchMaster(daysOverride) {
         해운비원가: _seaCost, 해운비매출: _seaRev, 해운비확인: _seaChk, 세관창고료: sf['세관창고료'] ?? '',   // [v3.2.164] 전체보기 15·16·17 · [3판 F2] 해운비확인 = 금액 대신 「사서함에서 확인」
         member: cust.회원명 || memberByShip[s.id] || '', 납세의무자: taxpayer,
         포워딩사: sf['포워딩사'] || '', 한국포워딩사: sf['한국포워딩사'] || '', blNo: String(sf['BL번호'] || '').trim(),
-        테이프색상: sf['테이프색상'] || '', 마킹: _transportMarkRange(base, seqs),
+        테이프색상: sf['테이프색상'] || '', 마킹: t50MarkRange(base, seqs, _t50k),
         boxCount: boxes.length, cbmSum, kgSum,
         회사: cust.회사명 || '', 요청사항: requestByShip[s.id] || '', 가장큰박스: _bigBox, 배차방식: sf['배차방식'] || '', 배송유형: sf['배송유형'] || '',   // [v3.2.192/226] 배차방식(직원)·배송유형(고객)
         보세창고: sf['보세창고'] || '', 입항일: sf['입항일'] || '', 통관일: sf['통관완료일'] || sf['통관일'] || '',   // [v3.2.193] 통관일시=통관완료일(수입신고수리) 우선
@@ -19136,7 +19257,7 @@ async function fetchBookingSummary(mode) {
       try {
         const url = `/${TABLES.Boxes}?filterByFormula=${encodeURIComponent(`SEARCH('${mailbox}',ARRAYJOIN({Shipment}))`)}`
                   + `&fields[]=박스순번&fields[]=무게KG&fields[]=부피CBM&fields[]=배송방식&fields[]=송장번호`;   // [v3.2.93] 배송방식·송장번호(택배 일괄삽입)
-        boxes = await apiPaged(url);
+        boxes = await t50FetchBoxes(url, ['포장종류', '가로cm', '세로cm', '높이cm']);   // [T-0050] 포장 종류 · 파레트/마대 치수(위챗 중문)
       } catch (e) {
         console.warn('[booking] Boxes 조회 실패:', mailbox, e.message);
       }
@@ -19150,6 +19271,10 @@ async function fetchBookingSummary(mode) {
       });
       const boxCount = boxes.length;
       const isReady = boxCount > 0 && !missingMeasure;
+      // [T-0050] 종류별 개수 · 파레트/마대 치수(가로*세로*높이) — 위챗 중문 문구용
+      const _t50 = { box: 0, pal: 0, sack: 0, palDims: [], sackDims: [] };
+      boxes.forEach(b => { const bf = b.fields || {}; const k = t50KindOfField(bf['포장종류']); const dim = [bf['가로cm'], bf['세로cm'], bf['높이cm']].map(x => +(parseFloat(x) || 0));
+        if (k === 'P') { _t50.pal++; _t50.palDims.push(dim); } else if (k === 'M') { _t50.sack++; _t50.sackDims.push(dim); } else _t50.box++; });
       // [v3.2.95] 배송방식(Shipments 우선 → 박스 폴백) — 견적·분기 공용
       const _bkMethod = (function(){ const m = String(sf['배송방식']||'').trim(); if (m) return m; const set = new Set(boxes.map(b=>String((b.fields||{})['배송방식']||''))); return set.has('택배')||set.has('parcel') ? '택배' : (set.has('화물')||set.has('cargo') ? '화물' : ''); })();
       // [v3.2.138] 표시용 — 대행종류 실유형 집합 / 배송방식 집합(화물+택배 섞이면 둘 다). 게이트·계산 무관.
@@ -19161,7 +19286,7 @@ async function fetchBookingSummary(mode) {
         mailbox, shipDate, status,
         member: cust.회원명 || memberByShip[s.id] || '',   // [v3.2.71] Customers 회원명 없으면 Orders.회원명 폴백
         company: cust.회사명 || '',
-        boxCount, kgSum, cbmSum, missingMeasure, isReady,
+        boxCount, kgSum, cbmSum, missingMeasure, isReady, t50: _t50,
         // [v3.2.87] 문서 누락 감지 — BL파일/번호/CO파일 읽기만(신규 필드 X)
         blHasFile: Array.isArray(sf['BL파일']) && sf['BL파일'].length > 0,
         blNo: String(sf['BL번호'] || '').trim(),
@@ -19210,15 +19335,8 @@ function renderBookingTable(rows, dateLabel) {
   const allReady = notReady.length === 0 && rows.length > 0;
 
   // 복사용 텍스트 생성 (게이트 상관없이 — 게이트는 버튼 활성만 제어)
-  const lines = [];
-  lines.push(`[강하고 부킹 ${dateLabel}]`);
-  rows.forEach(r => {
-    const nameTag = r.company ? `${r.member}(${r.company})` : r.member;
-    lines.push(`- ${r.mailbox} ${nameTag} : ${r.kgSum.toFixed(1)}kg / ${fmtCBM(r.cbmSum)}CBM`);
-  });
-  lines.push('');
-  lines.push(`합계: ${totalKg.toFixed(1)}kg / ${fmtCBM(totalCbm)}CBM (사서함 ${rows.length}개)`);
-  bookingState.textForCopy = lines.join('\n');
+  // [v3.2.259 T-0050] 포워딩 위챗 문구 = 중국어 하나(그날 모든 사서함 합계 · 파레트/마대 치수). 「@담당자」는 직원이 붙임.
+  bookingState.textForCopy = t50WechatText(rows, bookingState.days);
 
   // HTML 테이블
   let html = '';
@@ -19293,6 +19411,7 @@ function renderBookingTable(rows, dateLabel) {
   if (allReady) {
     html += `<div style="font-size:13px; color:#1b5e20; font-weight:600; margin-bottom:8px;">✓ 모든 사서함 박스 입력 완료 — 위챗 복사 가능</div>`;
     html += `<button onclick="copyBookingText()" style="padding:9px 18px; background:#0a7b40; color:#fff; border:none; border-radius:6px; cursor:pointer; font-weight:700; font-size:13px;">💬 위챗 복사</button>`;
+    html += `<pre id="t50WechatPreview" style="margin:8px 0 0; padding:10px 12px; background:#f5fbf6; border:1px solid #bfe3c9; border-radius:6px; font-size:13px; line-height:1.6; white-space:pre-wrap;">${escAttr(bookingState.textForCopy)}</pre>`;   // [T-0050] 복사될 중문 문구 미리보기
     html += `<button onclick="copyCoRequest()" style="margin-left:8px; padding:9px 18px; background:#C9973A; color:#fff; border:none; border-radius:6px; cursor:pointer; font-weight:700; font-size:13px;" title="화물 사서함 BL정보 기반 중국어 CO 발급 요청 메시지 복사">📋 CO 요청 복사</button>`;
   } else {
     html += `<div style="font-size:13px; color:#9a7b2a; font-weight:600; margin-bottom:6px;">🔒 박스 미입력 사서함 ${notReady.length}건 — 위챗 복사 잠금</div>`;
@@ -19546,6 +19665,22 @@ function _transportMarkRange(base, seqs) {
   }
   return `${base}-${parts.join(',')}`;
 }
+// [v3.2.259 T-0050] 마킹 — 파레트 · 마대가 있으면 종류별 범위(예 AP2783-1~4,P1,M1~M2). 박스만 있으면 _transportMarkRange 그대로.
+//   kinds = 같은 순서의 접두어 배열('' · 'P' · 'M'). seqs 와 길이가 같다.
+function t50MarkRange(base, seqs, kinds) {
+  if (!kinds || !kinds.some(k => k)) return _transportMarkRange(base, seqs);
+  const by = { '': [], P: [], M: [] };
+  seqs.forEach((s, i) => by[kinds[i] || ''].push(s));
+  const parts = [];
+  T50_KINDS.forEach(k => { const s = by[k.p].slice().sort((a, b) => a - b); if (!s.length) return; parts.push(_transportMarkRange('', s).slice(1).split(',').map(x => k.p + x.replace('~', '~' + k.p)).join(',')); });
+  return `${base}-${parts.join(',')}`;
+}
+// Boxes 조회 URL 에 포장종류 · 치수를 더해 읽고, 필드가 아직 없으면(스키마 추가 전) 원래 URL 로 다시 읽는다(= 전부 박스).
+async function t50FetchBoxes(url, extra) {
+  const add = (extra || ['포장종류']).map(n => '&fields[]=' + encodeURIComponent(n)).join('');
+  try { return await apiPaged(url + add); }
+  catch (e) { return await apiPaged(url + (extra || ['포장종류']).filter(n => n !== '포장종류').map(n => '&fields[]=' + encodeURIComponent(n)).join('')); }
+}
 
 // [v3.2.69] 운송사/택배사 배차 manifest 다운로드 (공용 함수 + forCourier 플래그 — 필터·평균행만 차이).
 //   데이터: 부킹 조회 결과(bookingState) 재활용 + Shipments/Orders/Boxes 추가필드만 재조회. 전부 기존 필드. 새 API 0.
@@ -19588,10 +19723,12 @@ async function downloadTransportExcel(forCourier) {
     for (const s of ships) {
       const sf = s.fields || {}; const mailbox = sf['사서함'] || '';
       let boxes = [];
-      try { boxes = await apiPaged(`/${TABLES.Boxes}?filterByFormula=${encodeURIComponent(`SEARCH('${mailbox}',ARRAYJOIN({Shipment}))`)}&fields[]=박스순번&fields[]=배송방식&fields[]=무게KG&fields[]=부피CBM`); } catch (e) {}
+      try { boxes = await t50FetchBoxes(`/${TABLES.Boxes}?filterByFormula=${encodeURIComponent(`SEARCH('${mailbox}',ARRAYJOIN({Shipment}))`)}&fields[]=박스순번&fields[]=배송방식&fields[]=무게KG&fields[]=부피CBM`); } catch (e) {}   // [T-0050] 포장종류
       const mine = boxes.filter(b => String((b.fields || {})['배송방식'] || '').trim() === method);
       if (!mine.length) continue;   // 이 사서함엔 해당 방식 박스 없음 → 양식에서 제외
-      const seqs = mine.map(b => parseInt((b.fields || {})['박스순번']) || 0).filter(n => n > 0).sort((a, b) => a - b);
+      const _t50m = mine.map(b => ({ s: parseInt((b.fields || {})['박스순번']) || 0, k: t50KindOfField((b.fields || {})['포장종류']) })).filter(x => x.s > 0);
+      const seqs = _t50m.some(x => x.k) ? _t50m.map(x => x.s) : mine.map(b => parseInt((b.fields || {})['박스순번']) || 0).filter(n => n > 0).sort((a, b) => a - b);
+      const _t50kinds = _t50m.some(x => x.k) ? _t50m.map(x => x.k) : null;
       const kg = mine.reduce((t, b) => t + (parseFloat((b.fields || {})['무게KG']) || 0), 0);
       const cbm = mine.reduce((t, b) => t + (parseFloat((b.fields || {})['부피CBM']) || 0), 0);
       const recv = recvByShip[s.id] || {};
@@ -19599,7 +19736,7 @@ async function downloadTransportExcel(forCourier) {
       rows.push({
         carrier, warehouse: WAREHOUSE,
         화주: recv.수취인이름 || recv.회원명 || '', bl: sf['BL번호'] || '', tape: sf['테이프색상'] || '',   // [v3.2.70] 수취인이름 없으면 회원명 폴백
-        마킹: _transportMarkRange(base, seqs), 박스수: mine.length, cbm, kg,
+        마킹: t50MarkRange(base, seqs, _t50kinds), 박스수: mine.length, cbm, kg,
         연락처: recv.연락처 || '', 주소: recv.수취인주소 || '', 선착불: '선불', 비고: recv.배송요청사항 || '',
       });
     }
@@ -20144,6 +20281,25 @@ async function saveBatchDocs() {
   _batchProgress.hide();   // [v3.2.184] 완료 → 오버레이 닫고 결과 요약 노출
 }
 
+// [v3.2.259 T-0050] 포워딩 위챗 문구(중문) — 体积 = ΣCBM 소수 2자리 · 重量 = Σkg 정수 반올림 · 票数 = 사서함 수 · 件数 = 박스 + 파레트 + 마대(괄호 = 있는 종류만)
+//   托盘 / 编织袋 치수 줄은 그 종류가 있을 때만 · 같은 치수(가로*세로*높이)는 한 줄 + *개수 · 날짜 = 조회한 선적일(M/D · 범위면 M/D~M/D).
+function t50WechatText(rows, days) {
+  const md = d => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(d || '')); return m ? `${+m[2]}/${+m[3]}` : ''; };
+  const ds = (days && days.length) ? days : [];
+  const dl = ds.length > 1 ? `${md(ds[0])}~${md(ds[ds.length - 1])}` : md(ds[0]);
+  let cbm = 0, kg = 0, nb = 0, np = 0, nm = 0; const pd = [], sd = [];
+  (rows || []).forEach(r => {
+    cbm += parseFloat(r.cbmSum) || 0; kg += parseFloat(r.kgSum) || 0;
+    const x = r.t50 || { box: r.boxCount || 0, pal: 0, sack: 0, palDims: [], sackDims: [] };
+    nb += x.box; np += x.pal; nm += x.sack; pd.push(...x.palDims); sd.push(...x.sackDims);
+  });
+  const grp = list => { const m = new Map(); list.forEach(d => { const k = d.join('*'); m.set(k, (m.get(k) || 0) + 1); }); return [...m].map(([k, n]) => `  ${k}*${n}`); };
+  const parts = []; if (nb) parts.push('纸箱' + nb); if (np) parts.push('托盘' + np); if (nm) parts.push('编织袋' + nm);
+  const L = [`【${dl} 预计出货】`, `体积：${cbm.toFixed(2)}方`, `重量：${Math.round(kg)}kg`, `票数：${(rows || []).length}票`, `件数：${nb + np + nm}件${parts.length ? '（' + parts.join('，') + '）' : ''}`];
+  if (np) { L.push('托盘尺寸（长*宽*高*数量）：'); L.push(...grp(pd)); }
+  if (nm) { L.push('编织袋尺寸（长*宽*高*数量）：'); L.push(...grp(sd)); }
+  return L.join('\n');
+}
 async function copyBookingText() {
   const text = bookingState.textForCopy || '';
   if (!text) return;
@@ -20201,7 +20357,7 @@ async function calcCoJudgeLite(shipmentId) {
     products = await apiPaged(`/${TABLES.Products}?filterByFormula=${encodeURIComponent(prodFormula)}${prodFields}`);
   }
 
-  const boxes = await apiPaged(
+  const boxes = await t50FetchBoxes(   // [T-0050] 포장종류 — 파레트 1 과 박스 1 이 겹치지 않게
     `/${TABLES.Boxes}?filterByFormula=${encodeURIComponent(`SEARCH('${shipmentName}',ARRAYJOIN({Shipment}))`)}`
     + `&fields[]=${encodeURIComponent('부피CBM')}&fields[]=${encodeURIComponent('무게KG')}&fields[]=${encodeURIComponent('박스순번')}`
   );
@@ -20239,7 +20395,7 @@ async function calcCoJudgeLite(shipmentId) {
   state.boxes = {};
   boxes.forEach(b => {
     const bf = b.fields || {};
-    const num = String(bf['박스순번'] || b.id);
+    const num = bf['박스순번'] ? t50KeyOfRecord(bf) : String(b.id);
     state.boxes[num] = { cbm: bf['부피CBM'], kg: bf['무게KG'] };
   });
   state.costItems = costItems;
