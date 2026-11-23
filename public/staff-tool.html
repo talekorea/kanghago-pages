@@ -458,7 +458,7 @@
   <button class="lang-btn" data-lang="en" onclick="setLang('en')" data-i18n="lang.en">English</button>
 </div>
 
-<h1><span data-i18n="app.title">인보이스 통합 도구</span> <span style="font-size:14px;color:var(--gold);font-weight:normal;" id="appVer" title="이 버전이 최신인지 사장님과 대조 — 다르면 브라우저 새로고침(Ctrl+Shift+R) 또는 최신 파일로 교체">v3.2.257</span> <span id="staffHeaderInfo" style="font-size:11px; color:#888; font-weight:normal; margin-left:8px;"></span> <span id="blNoHeader" style="font-size:12px; font-weight:700; color:#1B5E9A; font-family:ui-monospace,monospace; margin-left:8px;"></span></h1>
+<h1><span data-i18n="app.title">인보이스 통합 도구</span> <span style="font-size:14px;color:var(--gold);font-weight:normal;" id="appVer" title="이 버전이 최신인지 사장님과 대조 — 다르면 브라우저 새로고침(Ctrl+Shift+R) 또는 최신 파일로 교체">v3.2.258</span> <span id="staffHeaderInfo" style="font-size:11px; color:#888; font-weight:normal; margin-left:8px;"></span> <span id="blNoHeader" style="font-size:12px; font-weight:700; color:#1B5E9A; font-family:ui-monospace,monospace; margin-left:8px;"></span></h1>
 <p class="intro" data-i18n="app.intro">HS코드 · 세율 · 환율 · 작업비(제품별) · 박스 · 부대비용 · 원산지증명 FTA를 한 화면에서 처리. 자동 분배 계산으로 제품별 최종 USD 단가를 미리 봅니다.</p>
 
 <!-- Phase C-C1·C4: 5단계 워크플로 진행판 (게이트 상태 포함) -->
@@ -1197,9 +1197,9 @@
   </div><!-- /invoicePreviewWrap [v3.2.211] -->
   <!-- [v3.2.257 T-0048 R4] 3단계 가격표 — 새 방식(lclV2Active) 사서함만 채움 · 기존 사서함은 빈 칸(표시 0) -->
   <div id="t48PriceWrap" style="display:none; margin-top:14px;"></div>
-  <!-- [v3.2.257 T-0048 R5] 알리코인 차감 내역서 — Shipments 저장(프리즈)값만 · 인쇄용 1장 -->
+  <!-- [v3.2.257 T-0048 R5 → v3.2.258 T-0049] 해운비 인보이스 PDF — Shipments 저장(프리즈)값만 · PI 모양 A4 1쪽 다운로드 -->
   <div id="t48StatementWrap" style="margin-top:12px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-    <button type="button" id="t48StatementBtn" onclick="openAlicoinStatement()" style="padding:7px 14px; background:#1A3358; border:1px solid #1A3358; border-radius:6px; color:#fff; cursor:pointer; font-size:12px; font-weight:700;">🧾 알리코인 차감 내역서 (인쇄 1장)</button>
+    <button type="button" id="t48StatementBtn" onclick="downloadFreightInvoicePdf()" style="padding:7px 14px; background:#1A3358; border:1px solid #1A3358; border-radius:6px; color:#fff; cursor:pointer; font-size:12px; font-weight:700;">📄 해운비 인보이스 PDF</button>
     <span id="t48StatementReason" style="font-size:11px; color:#c0392b;"></span>
   </div>
   <!-- v2.9.14: 환율 정보 블록 (인보이스/패킹리스트 출력 시 표기) -->
@@ -15499,56 +15499,198 @@ function t48StatementData() {
   if (Math.abs(sumRaw - totalRaw) >= 0.005 || Math.abs(sum - total) >= 0.005) return { block: `저장 합계 불일치 — 항목 합 ¥${sum.toFixed(2)} ≠ 청구_알리코인_CNY ¥${total.toFixed(2)}` };
   return { block: '', items, total, f };
 }
-function buildAlicoinStatementHtml(d) {
-  const f = d.f;
-  const cf = (state.customer && state.customer.fields) || {};
-  const cust = [cf['회원명'], cf['회사명']].map(x => String(x || '').trim()).filter(Boolean).join(' · ') || '—';
-  const m = v => '¥' + v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  // 청구CBM · 요일단가 = 박스 · 선적일 기준 참고(저장 필드 없음 · calcSeaFreightKRW 호출만). 금액은 전부 저장값.
-  //   [2판 F5] 실시간 계산 금액은 내역서에 넣지 않는다 — 참고 두 칸은 지금 계산한 해운비가 저장 해운비와 같을 때만 보이고, 다르면 금액 없는 안내 한 줄.
-  let cbmLine = '—', rateLine = '—', note = '';
+// ========== [v3.2.258 T-0049] 해운비 인보이스 PDF(FREIGHT INVOICE) — R5 인쇄 창을 PI 모양 PDF 다운로드로 바꿈 ==========
+//   금액 = Shipments 저장(프리즈)값만(t48StatementData 막힘 4조건 그대로) + 전자상거래 = 막힘. Basis(CBM · 단가 · SKU)는 지금 계산한 그 줄 금액 = 저장값일 때만, 다르면 '—'.
+//   만드는 법 = 결제용 인보이스(PI) 그대로(html2canvas + jsPDF · A4 1쪽 · 강하고 로고). Airtable 쓰기 · 첨부 저장 0(다운로드만).
+function t49FreightInvoiceData(opts) {
+  opts = opts || {};
+  const f0 = state && state.shipment && state.shipment.fields;
+  if (f0 && String(f0['통관트랙'] || '').trim() === '전자상거래') return { block: '전자상거래 사서함 — 해운비 인보이스 대상 아님' };
+  const s = t48StatementData();
+  if (s.block) return { block: s.block };
+  const f = s.f;
+  const v = {}; s.items.forEach(x => { v[x.k] = x.v; });
+  const same = (calc, saved) => Number.isFinite(Number(calc)) && Math.abs(t48Round2(calc) - saved) < 0.005;
+  const cbm = (typeof getTotalCbm === 'function') ? getTotalCbm() : 0;
+  const sku = (typeof getShipmentSkuCount === 'function') ? getShipmentSkuCount() : 0;
+  const shipDate = String((typeof getSeaShipDate === 'function' ? getSeaShipDate() : f['선적일']) || '').slice(0, 10);
+  let seaBasis = '—', seaSub = '', billCbm = '—';
   try {
     const rcu = parseFloat((document.getElementById('rateCnyUsd') || {}).value) || 0, ruk = parseFloat((document.getElementById('rateUsdKrw') || {}).value) || 0;
-    const sea = calcSeaFreightKRW(getTotalCbm(), getSeaShipDate(), ruk, getTotalKg(), rcu);
+    const sea = calcSeaFreightKRW(cbm, shipDate, ruk, (typeof getTotalKg === 'function') ? getTotalKg() : 0, rcu);
     const v2 = !!(sea && sea.lclV2);
-    const same = !!(sea && !sea.error && sea.billCbm > 0 && Number.isFinite(Number(sea.cny)) && Math.abs(t48Round2(sea.cny) - d.items[1].v) < 0.005);
-    if (same) { cbmLine = sea.billCbm.toFixed(v2 ? 1 : 2) + ' CBM'; rateLine = `${t48Esc((sea.rate || {}).name || '')} ${v2 ? '¥' : '$'}${t48Esc((sea.rate || {}).unit)}/CBM${v2 && sea.billCbm <= LCL_V2_MIN_CBM ? ' (최소요금 적용)' : ''}`; }
-    else note = '청구CBM · 요일단가: 지금 박스 · 환율 기준 계산이 저장된 해운비와 달라 표시하지 않습니다(내역서 금액 = 저장값).';
-  } catch (e) { note = '청구CBM · 요일단가: 지금 계산할 수 없어 표시하지 않습니다(내역서 금액 = 저장값).'; }
+    if (sea && !sea.error && sea.billCbm > 0 && same(sea.cny, v['청구_해운비_CNY'])) {
+      const cur = v2 ? '¥' : '$', unit = (sea.rate || {}).unit;
+      billCbm = sea.billCbm.toFixed(v2 ? 1 : 2) + ' CBM';
+      seaBasis = (v2 && sea.billCbm <= LCL_V2_MIN_CBM) ? `최소요금(≤${LCL_V2_MIN_CBM} CBM)` : `${billCbm} × ${cur}${unit}`;
+      seaSub = `요일 단가 ${(sea.rate || {}).name || ''} ${cur}${unit}/CBM`;
+    }
+  } catch (e) {}
+  let coSame = false, coSheets = 1;
+  try { const cd = calcCoDetail(); coSame = same(cd.co, v['청구_CO_CNY']); coSheets = cd.sheets || 1; } catch (e) {}
+  const hSame = same(calcHandlingCny(cbm), v['핸들링CNY']);
+  const dSame = same(calcDocumentFeeCny(sku), v['도큐먼트피CNY']);
+  const items = [
+    { desc: 'Ocean Freight (LCL) 해운비', sub: seaSub, basis: seaBasis, amount: v['청구_해운비_CNY'] },
+    { desc: 'B/L Issuance Fee BL 발급료', sub: '', basis: same(BL_FEE_CNY, v['청구_BL_CNY']) ? '1건' : '—', amount: v['청구_BL_CNY'] },
+  ];
+  if (v['청구_CO_CNY'] > 0) items.push({ desc: 'Certificate of Origin 원산지증명(CO)', sub: coSame ? 'FTA 절세가 있을 때만 발급' : '', basis: coSame ? (coSheets > 1 ? `${coSheets}장` : '1건') : '—', amount: v['청구_CO_CNY'] });
+  items.push({ desc: 'Handling Fee 핸들링', sub: hSame ? `1 CBM까지 ¥${HANDLING_BASE_CNY} + 0.1 CBM마다 ¥${HANDLING_STEP_CNY}` : '', basis: hSame ? `${fmtCBM(cbm)} CBM` : '—', amount: v['핸들링CNY'] });
+  items.push({ desc: 'Document Fee 도큐먼트피', sub: dSame ? 'SKU 20개까지 무료' : '', basis: dSame ? `SKU ${sku}` : '—', amount: v['도큐먼트피CNY'] });
   const rk = Number(f['환율CNY_KRW']);
-  const krw = Number.isFinite(rk) && rk > 0 ? `₩${Math.round(d.total * rk).toLocaleString()} (환율 CNY→KRW ${rk})` : '—';
-  const today = new Date(); const ymd = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
-  const rows = d.items.map(x => `<tr><td>${t48Esc(x.label)}</td><td class="n">${m(x.v)}</td></tr>`).join('');
-  return `<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>알리코인 차감 내역서 ${t48Esc(f['사서함'] || '')}</title>
-<style>@page{size:A4;margin:16mm}body{font-family:Pretendard,'Apple SD Gothic Neo','Malgun Gothic',sans-serif;color:#1A3358;background:#fff;margin:0;padding:24px}
-h1{font-size:20px;margin:0 0 4px}.sub{font-size:12px;color:#555;margin-bottom:16px}table{width:100%;border-collapse:collapse;font-size:13px;margin-bottom:14px}
-th,td{border:1px solid #c9ced8;padding:7px 10px;text-align:left}th{background:#eef1f6;width:28%}.n{text-align:right;font-variant-numeric:tabular-nums}
-tr.tot td{font-weight:800;background:#eef1f6}.foot{border:2px solid #1A3358;padding:10px 12px;font-weight:700;font-size:13px}.note{font-size:11px;color:#555;margin-top:8px}</style></head>
-<body><h1>알리코인 차감 내역서</h1><div class="sub">강하고 · 발행 ${ymd} · 이번 선적 물류 부대비용</div>
-<table><tr><th>사서함</th><td>${t48Esc(f['사서함'] || '')}</td></tr><tr><th>고객</th><td>${t48Esc(cust)}</td></tr><tr><th>선적일</th><td>${t48Esc(String(f['선적일'] || '').slice(0, 10) || '—')}</td></tr>
-<tr><th>BL번호</th><td>${t48Esc(f['BL번호'] || '—')}</td></tr><tr><th>청구CBM</th><td>${cbmLine}</td></tr><tr><th>요일단가</th><td>${rateLine}</td></tr></table>
-<table><thead><tr><th style="width:auto">항목</th><th class="n" style="width:30%">금액 (CNY)</th></tr></thead><tbody>${rows}
-<tr class="tot"><td>합계 (알리코인 차감)</td><td class="n">${m(d.total)}</td></tr><tr><td>참고 원화</td><td class="n">${krw}</td></tr></tbody></table>
-<div class="foot">알리코인(예치금)에서 차감 · FREIGHT PREPAID · 계좌이체 금액 아님</div>
-<div class="note">제품 대금 · 중국 운송비 · 작업비는 이 내역서에 들어가지 않습니다. 금액은 사서함에 저장된 값입니다.${note ? '<br>' + t48Esc(note) : ''}</div>
-</body></html>`;
+  const iss = resolveIssueDate(opts.issueDate);
+  const ymd = /^\d{4}-\d{2}-\d{2}$/.test(shipDate) ? shipDate : '';
+  const dow = ymd ? ['일', '월', '화', '수', '목', '금', '토'][new Date(+ymd.slice(0, 4), +ymd.slice(5, 7) - 1, +ymd.slice(8, 10)).getDay()] : '';
+  const mailbox = String(f['사서함'] || '');
+  return {
+    block: '', mailbox, invoiceNo: `${mailbox}-FI-${ymd ? ymd.slice(2).replace(/-/g, '') : iss.yymmdd}`, date: iss.date,
+    issuer: PAYMENT_INVOICE_ISSUER, customer: buildPaymentInvoiceData({}).customer,   // 고객 칸 = PI 와 같은 폴백 규칙
+    shipDate: ymd ? `${ymd} (${dow})` : '—', blNo: String(f['BL번호'] || '').trim() || '—', billCbm,
+    items, total: s.total, krwRate: (Number.isFinite(rk) && rk > 0) ? rk : 0, krw: (Number.isFinite(rk) && rk > 0) ? Math.round(s.total * rk) : null,
+  };
 }
-function t48UpdateStatementBtn() {
+function t49FreightInvoiceFilename(d) { return `${d.mailbox || 'AP'}_해운비인보이스.pdf`; }
+function renderFreightInvoiceHTML(d) {
+  const esc = t48Esc;
+  const cny = n => '¥' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const td = 'padding:7px 8px; border-bottom:1px solid #eee; vertical-align:top;';
+  const rows = d.items.map((it, i) => `
+    <tr class="fi-row">
+      <td style="${td} text-align:center;">${i + 1}</td>
+      <td style="${td}">${esc(it.desc)}${it.sub ? `<div style="color:#888; font-size:11px;">${esc(it.sub)}</div>` : ''}</td>
+      <td class="fi-basis" style="${td} text-align:right; white-space:nowrap;">${esc(it.basis)}</td>
+      <td class="fi-amt" style="${td} text-align:right; white-space:nowrap;">${cny(it.amount)}</td>
+    </tr>`).join('');
+  const cell = (k, val) => `<div style="flex:1; padding:7px 10px; border-right:1px solid #d7dde6;"><div style="font-size:11px; color:#666;">${k}</div><b style="white-space:nowrap;">${esc(val)}</b></div>`;
+  return `
+    <div style="display:flex; justify-content:space-between; align-items:flex-start; border-bottom:3px solid #1B2A3B; padding-bottom:14px; margin-bottom:18px;">
+      <div><img src="${KANGHAGO_LOGO_BASE64}" alt="강하고" style="height:42px; width:auto;" /></div>
+      <div style="text-align:right;"><div style="font-size:26px; font-weight:800; letter-spacing:1px; color:#1B2A3B;">FREIGHT INVOICE</div>
+        <div style="font-size:12px; color:#666; margin-top:4px;">No. ${esc(d.invoiceNo)} &nbsp;·&nbsp; Date ${esc(d.date)}</div>
+        <div style="font-size:11px; color:#999;">Currency: CNY &nbsp;·&nbsp; FREIGHT PREPAID</div></div>
+    </div>
+    <div style="display:flex; justify-content:space-between; gap:24px; margin-bottom:16px; font-size:12px; line-height:1.6;">
+      <div style="flex:1;"><div style="font-weight:700; color:#1B5E9A; margin-bottom:4px;">Issuer (발행자)</div>
+        ${esc(d.issuer.name)}<br>${esc(d.issuer.addr)}<br>${esc(d.issuer.regNo)}</div>
+      <div style="flex:1;"><div style="font-weight:700; color:#1B5E9A; margin-bottom:4px;">Bill to (고객)</div>
+        ${esc(d.customer.company)}<br>${esc(d.customer.name)}<br>${esc(d.customer.addr)}<br>${esc(d.customer.phone)} · ${esc(d.customer.email)}</div>
+    </div>
+    <div style="display:flex; border:1px solid #d7dde6; margin-bottom:16px; font-size:12px;">
+      ${cell('사서함 (Mailbox)', d.mailbox)}${cell('선적일 (Shipping date)', d.shipDate)}${cell('B/L No.', d.blNo)}${cell('청구 CBM (Billing CBM)', d.billCbm).replace('border-right:1px solid #d7dde6;', '')}
+    </div>
+    <table style="width:100%; border-collapse:collapse; font-size:12px;">
+      <thead><tr style="background:#1B2A3B; color:#fff;">${[['No', 'center', '36px'], ['Description', 'left', ''], ['Basis', 'right', '130px'], ['Amount (CNY)', 'right', '110px']].map(([h, al, w]) => `<th style="padding:8px; text-align:${al};${w ? ' width:' + w + ';' : ''} background:#1B2A3B; color:#fff; font-weight:700; border:0;">${h}</th>`).join('')}</tr></thead>
+      <tbody>${rows}</tbody>
+      <tfoot>
+        <tr><td colspan="3" style="padding:9px 8px; text-align:right; font-weight:800; border-top:2px solid #1B2A3B;">TOTAL (CNY)</td>
+          <td class="fi-total" style="padding:9px 8px; text-align:right; font-weight:800; border-top:2px solid #1B2A3B; color:#1B5E9A; font-size:14px; white-space:nowrap;">${cny(d.total)}</td></tr>
+        <tr><td colspan="3" style="padding:2px 8px; text-align:right; color:#666; font-size:11px;">참고 원화${d.krwRate ? ` (CNY→KRW ${esc(d.krwRate)})` : ''}</td>
+          <td class="fi-krw" style="padding:2px 8px; text-align:right; color:#666; font-size:11px; white-space:nowrap;">${d.krw != null ? '₩' + d.krw.toLocaleString('en-US') : '—'}</td></tr>
+      </tfoot>
+    </table>
+    <div style="margin-top:18px; padding:12px 14px; background:#f5f8ff; border:1px solid #c7dcf3; border-radius:6px; font-size:12px; line-height:1.7; display:flex; gap:14px; align-items:center;">
+      <div style="flex:none; border:2px solid #1B5E9A; color:#1B5E9A; font-weight:800; padding:6px 10px; border-radius:4px; transform:rotate(-4deg); letter-spacing:1px;">PAID</div>
+      <div><strong>알리코인(예치금)에서 차감 완료</strong> · FREIGHT PREPAID<br>이 금액은 계좌이체로 청구하지 않습니다. 국내 운임(택배·화물)은 별도 청구서로 안내드립니다.</div>
+    </div>
+    <div style="margin-top:16px; font-size:10px; color:#999; line-height:1.5;">※ 이 서류는 이번 선적에 사용된 물류 부대비용 내역입니다. 상품 대금 · 중국 내 운송비 · 현지 작업비는 포함하지 않습니다. 금액은 1차 인보이스 발행 때 고정된 값입니다.</div>`;
+}
+// PDF 만들기 — PI(_buildPaymentInvoicePdf)와 같은 html2canvas + jsPDF A4. 화면에 안 보이는 임시 칸에 그린 뒤 지운다. 길면 1쪽에 맞춰 줄인다.
+async function t49BuildFreightInvoicePdf(d) {
+  if (typeof html2canvas === 'undefined' || !window.jspdf) throw new Error('PDF 라이브러리 로드 실패 — 새로고침');
+  const host = document.createElement('div');
+  host.id = 't49FiDoc';
+  host.style.cssText = "position:fixed; left:0; top:0; z-index:-1; visibility:hidden; width:780px; padding:40px; background:#fff; font-family:'Pretendard Variable','Pretendard','Apple SD Gothic Neo','맑은 고딕',sans-serif; color:#1B2A3B;";
+  host.innerHTML = renderFreightInvoiceHTML(d);
+  document.body.appendChild(host);
+  try {
+    if (document.fonts && document.fonts.ready) { try { await document.fonts.ready; } catch (_) {} }
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const canvas = await html2canvas(host, { scale: 2, useCORS: true, backgroundColor: '#ffffff',
+      onclone: cd => { const h = cd.getElementById('t49FiDoc'); if (h) h.style.visibility = 'visible'; } });
+    if (!canvas || canvas.width < 10) throw new Error('해운비 인보이스 캡쳐 실패 — 다시 시도');
+    const { jsPDF } = window.jspdf;
+    const pdf = new jsPDF({ unit: 'mm', format: 'a4' });
+    let imgW = 190, imgH = (canvas.height * imgW) / canvas.width;
+    if (imgH > 277) { imgH = 277; imgW = (canvas.width * imgH) / canvas.height; }
+    pdf.addImage(canvas.toDataURL('image/png'), 'PNG', (210 - imgW) / 2, 10, imgW, imgH, undefined, 'FAST');   // 무손실 PNG 그대로 · 압축만(PI 방식은 장당 약 9MB)
+    return pdf;
+  } finally { host.remove(); }
+}
+function t48UpdateStatementBtn() {   // [T-0049] 버튼 = 해운비 인보이스 PDF · 막힘 = R5 4조건 + 전자상거래
   const btn = document.getElementById('t48StatementBtn'), why = document.getElementById('t48StatementReason');
   if (!btn) return;
-  const d = t48StatementData();
+  const d = t49FreightInvoiceData();
   btn.disabled = !!d.block;
   btn.style.opacity = d.block ? '0.45' : '1';
   btn.style.cursor = d.block ? 'not-allowed' : 'pointer';
   if (why) why.textContent = d.block ? ('막힘: ' + d.block) : '';
 }
-function openAlicoinStatement() {
-  const d = t48StatementData();
-  if (d.block) { if (typeof toastWarn === 'function') toastWarn(d.block, { title: '알리코인 차감 내역서' }); t48UpdateStatementBtn(); return; }
-  const w = window.open('', '_blank');
-  if (!w) { if (typeof toastWarn === 'function') toastWarn('팝업이 막혀 내역서를 열 수 없습니다 — 이 사이트 팝업 허용 후 다시', { title: '알리코인 차감 내역서' }); return; }
-  w.document.open(); w.document.write(buildAlicoinStatementHtml(d)); w.document.close();
-  try { w.focus(); setTimeout(() => { try { w.print(); } catch (e) {} }, 300); } catch (e) {}
+async function downloadFreightInvoicePdf() {
+  const d = t49FreightInvoiceData();
+  if (d.block) { if (typeof toastWarn === 'function') toastWarn(d.block, { title: '📄 해운비 인보이스' }); t48UpdateStatementBtn(); return; }
+  try {
+    const pdf = await t49BuildFreightInvoicePdf(d);
+    pdf.save(t49FreightInvoiceFilename(d));
+    if (typeof toastSuccess === 'function') toastSuccess('해운비 인보이스 PDF 다운로드 (Airtable 저장 없음)', { title: '📄 해운비 인보이스' });
+  } catch (e) {
+    if (typeof toastError === 'function') toastError('PDF 생성 실패: ' + (e.message || e));
+    console.error('[T-0049] downloadFreightInvoicePdf', e);
+  }
+}
+// 일괄 — 선적일 부킹 요약 사서함 순회(downloadBatchIp 와 같은 방식: _batchMode 쓰기 차단 · 막힌 사서함 건너뜀 · ZIP · 작업 사서함 복원).
+async function downloadBatchFreightInvoice() {
+  if (typeof checkVersionDrift === 'function') checkVersionDrift();
+  const rows = (bookingState.rows || []).slice();
+  if (!rows.length) { toastWarn && toastWarn('먼저 [선적일별 부킹 요약]을 조회하세요'); return; }
+  const loadingEl = document.getElementById('bookingLoadingMsg');
+  const origShipId = (state.shipment && state.shipment.id) || '';
+  let JSZip;
+  try { const m = await import(/* webpackIgnore: true */ 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm'); JSZip = m.default || m; }
+  catch (e) { toastError && toastError('ZIP 라이브러리 로드 실패 — 인터넷 확인'); return; }
+  const zip = new JSZip();
+  const done = [], skipped = [];
+  state._batchMode = true; state._batchWriteBlocked = 0;
+  _batchProgress.show('해운비 인보이스 일괄');
+  try {
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (loadingEl) loadingEl.textContent = `⏳ 해운비 인보이스 ${i + 1}/${rows.length} — ${r.mailbox}`;
+      _batchProgress.step(`해운비 인보이스 만드는 중… — ${r.mailbox}`, i + 1, rows.length);
+      try {
+        if (String(r.통관트랙 || '').trim() === '전자상거래') { skipped.push({ mb: r.mailbox, reason: '전자상거래 사서함 — 해운비 인보이스 대상 아님' }); continue; }
+        await loadShipment(r.id);
+        await _ensureRatesForBatch();   // Basis 계산용 화면 환율만(무저장)
+        const d = t49FreightInvoiceData();
+        if (d.block) { skipped.push({ mb: r.mailbox, reason: d.block }); continue; }
+        const pdf = await t49BuildFreightInvoicePdf(d);
+        zip.file(t49FreightInvoiceFilename(d), pdf.output('blob'));
+        done.push(r.mailbox);
+      } catch (e) { skipped.push({ mb: r.mailbox, reason: '오류 ' + (e.message || '') }); }
+    }
+  } finally {
+    state._batchMode = false;
+    _batchProgress.step('작업 사서함 복원 중…');
+    if (origShipId) { try { await loadShipment(origShipId); } catch (e) {} }
+    if (loadingEl) loadingEl.textContent = '';
+    _batchProgress.hide();
+  }
+  t49RenderBatchFiResult(done, skipped);
+  if (!done.length) { toastWarn && toastWarn(`해운비 인보이스 0건 — 전부 막힘(ZIP 없음 · 목록 확인)`, { title: '📄 해운비 인보이스 일괄' }); return; }
+  if (skipped.length) zip.file('_누락목록_해운비인보이스.txt', `[강하고 해운비 인보이스 일괄 — 누락 목록]\n선적일: ${bookingState.dateLabel || ''}\n생성: ${done.length}건 / 누락: ${skipped.length}건\n\n` + skipped.map(s => `${s.mb}\t${s.reason}`).join('\n') + '\n');
+  const zblob = await zip.generateAsync({ type: 'blob' });
+  const _ymd = ((String(bookingState.dateLabel || '').match(/\d{4}-\d{2}-\d{2}/) || [''])[0]).replace(/-/g, '') || 'export';
+  const a = document.createElement('a'); a.href = URL.createObjectURL(zblob); a.download = `해운비인보이스_${_ymd}.zip`;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  toastWarn && toastWarn(`해운비 인보이스 ${done.length}건 ZIP 다운로드${skipped.length ? ` · 누락 ${skipped.length}건(목록.txt 동봉)` : ''} · Airtable 저장 없음`, { title: '📄 해운비 인보이스 일괄', duration: 8000 });
+}
+function t49RenderBatchFiResult(done, skipped) {
+  const box = document.getElementById('batchFiResult');
+  if (!box) return;
+  box.innerHTML = `<div style="margin-top:8px; padding:10px 12px; background:#f5f8ff; border:1px solid #c7dcf3; border-radius:6px; font-size:12px;">
+    <div style="font-weight:700; color:#1B2A3B;">📄 해운비 인보이스 일괄: ZIP 담음 ${done.length} · 누락 ${skipped.length}${done.length ? '' : ' (ZIP 없음)'} · 다운로드 전용(Airtable 저장 없음)</div>
+    ${done.length ? `<div class="fi-done" style="color:#1B2A3B; margin-top:4px;">📄 ZIP 포함(${done.length}): ${done.map(t48Esc).join(', ')}</div>` : ''}
+    ${skipped.length ? `<div class="fi-skip" style="color:#c0392b; margin-top:3px;">⚠ 누락: ${skipped.map(s => `<span class="fi-skip-row">${t48Esc(s.mb)}(${t48Esc(s.reason)})</span>`).join(' · ')}</div>` : ''}
+  </div>`;
 }
 
 function toggleInvoicePreview(btn) {
@@ -19183,6 +19325,12 @@ function renderBookingTable(rows, dateLabel) {
     <button onclick="downloadBatchIp('co')" style="padding:8px 16px; margin-right:8px; background:#0a7b40; color:#fff; border:none; border-radius:6px; cursor:pointer; font-weight:700; font-size:13px;" title="CO 발급기관 전달용 — 그날 선적분 중 CO 발급 대상(절세 ≥ ¥100)만 묶습니다. 절세<¥100(기본세율 신고)은 배제.">📄 CO 발급용 IP</button>
     <button onclick="downloadBatchIp('final')" style="padding:8px 16px; background:#1B2A3B; color:#fff; border:none; border-radius:6px; cursor:pointer; font-weight:700; font-size:13px;">📋 최종 IP 전체</button>
     <div id="batchIpResult"></div>
+  </div>`;
+  // [v3.2.258 T-0049] 해운비 인보이스 일괄 — 그 선적일 사서함마다 해운비 인보이스 PDF → ZIP(막힌 사서함 = 건너뜀 · 목록). 다운로드 전용.
+  html += `<div style="margin-top:10px; padding:12px; background:#f5f8ff; border:1px solid #c7dcf3; border-radius:6px;">
+    <div style="font-size:12px; color:#1B2A3B; font-weight:600; margin-bottom:8px;">📄 고객용 해운비 인보이스 <span style="font-weight:400; color:#888;">(알리코인 차감 물류비 · 저장값만 · 막힌 사서함은 건너뜀 · Airtable 저장 없음)</span></div>
+    <button id="t49BatchFiBtn" onclick="downloadBatchFreightInvoice()" style="padding:8px 16px; background:#1A3358; color:#fff; border:none; border-radius:6px; cursor:pointer; font-weight:700; font-size:13px;">📄 해운비 인보이스 일괄</button>
+    <div id="batchFiResult"></div>
   </div>`;
 
   // [v3.2.93] 배차 운영 입력 — 배송방식 분기(화물=차량번호·기사전화 / 택배=Boxes.송장번호 일괄삽입). 입력 즉시 자동저장(debounce).
