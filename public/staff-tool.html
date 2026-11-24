@@ -4829,7 +4829,7 @@ async function loadShipment(forceId) {
       };
     });
     state._t50ShipMixed = _t50Ships.size > 1;
-    state._t50LoadedKeys = new Set(Object.keys(state.boxes));   // [3판 H1] 불러올 때 이미 저장돼 있던 박스 키
+    { const _lv = t50Live(true); Object.entries(state.boxes).forEach(([k, b]) => { _lv[k] = { id: b.recordId || '', ship: b.shipType || '' }; }); }   // [4판 J1] 불러올 때 Airtable 에 있던 박스 레코드
     log(`✓ ${allBoxes.length}개 박스 로드됨`, 'ok');
 
     // v3.0.6: 부대비용/CO는 자동값이라 체크 복원 불필요. 단 국내운임/택배 적용여부 + 수정 금액만 복원.
@@ -6511,15 +6511,15 @@ function t50IsKindFieldMissing(e) {
 }
 // [2판 G2 · G3 · 3판 H3] 저장 전 Boxes 기존 조회(첫 쓰기 전 · 박스 저장이 쓰는 조회 그 자체) → { why, existing, kindRead }.
 //   why '' = 진행 · 그 밖 = 저장 안 함 사유. 조회 오류(503 · 429 · 권한 · 네트워크) = 중단 · 포장종류 필드 없음 확정 + 파레트/마대 = 중단(Products 포함 쓰기 0)
-//   · 필드 없음 확정 + 박스만 = 포장종류 빼고 다시 읽음(다시 읽기도 실패 = 중단). 결과(existing)는 박스 단계 upsert 가 그대로 쓴다 → 박스 단계에 따로 조회 없음(틈 0 · GET 1회).
+//   · 필드 없음 확정 + 박스만 = 포장종류 빼고 다시 읽음(다시 읽기도 실패 = 중단). 결과(existing)가 없으면 박스 단계에 들어가지 않는다(4판 J2 · 빈 표도 조회).
+//   [4판 J3] 박스 단계는 쓰기 직전 한 번 더 읽고(성공 = 최신 결과 · 실패 = 이 결과로 진행) — 이 조회가 실패하면 저장 전체 쓰기 0.
 function t50BoxExistingUrl() {
   const shipName = (state.shipment && state.shipment.fields['사서함']) || '';
   return `/${TABLES.Boxes}?filterByFormula=${encodeURIComponent(`SEARCH('${shipName}',ARRAYJOIN({Shipment}))`)}&fields[]=박스순번&fields[]=박스번호&fields[]=무게KG&fields[]=부피CBM&fields[]=CostItems`;
 }
 async function t50BoxSavePreflight() {
   if (!state.shipment) return { why: '' };
-  const keys = Object.keys(state.boxes || {});
-  if (!keys.length) return { why: '' };
+  const keys = Object.keys(state.boxes || {});   // [4판 J2] 박스 표가 비어 있어도 조회한다(저장 대기 중 번호가 들어와도 박스 단계가 이 결과를 씀)
   const url = t50BoxExistingUrl();
   const fail = e => ({ why: 'Boxes 조회 실패 — ' + String((e && e.message) || e).slice(0, 160) + ' (잠시 후 다시 저장)' });
   try { return { why: '', existing: await apiPaged(url + '&fields[]=' + encodeURIComponent('포장종류')), kindRead: true, shipId: state.shipment.id }; }
@@ -7037,20 +7037,18 @@ async function upsertBoxesByShipment(boxRecords, pre) {
   if (!state.shipment || !boxRecords || !boxRecords.length) return { patched: 0, created: 0, deleted: 0 };
   const shipName = state.shipment.fields['사서함'] || '';
   // 1. 현 Shipment 링크 박스 전수 조회
-  let existing = [];
   const _exUrl = t50BoxExistingUrl();
   // [T-0050] 포장종류 함께 조회(파레트 1 ≠ 박스 1). 필드가 아직 없으면(스키마 추가 전) 기존 조회 그대로 = 전부 박스.
-  // [2판 G2] 다시 읽기는 「포장종류 필드 없음」 확정 오류에만. 그 밖 조회 오류 = 박스 저장 중단(쓰기 0 · throw → 저장 실패 배너).
-  // [3판 H3] 저장 · 자동 저장은 첫 쓰기 전에 끝낸 조회 결과(pre = t50BoxSavePreflight)를 그대로 쓴다 — 여기서 다시 조회하지 않음.
-  let _kindRead = true;
-  if (pre && Array.isArray(pre.existing) && pre.shipId === state.shipment.id) { existing = pre.existing; _kindRead = pre.kindRead !== false; }
-  else try { existing = await apiPaged(_exUrl + '&fields[]=' + encodeURIComponent('포장종류')); }
-  catch (e0) {
-    if (!t50IsKindFieldMissing(e0)) throw new Error('Boxes 기존 조회 실패 — 박스 저장 중단(박스 쓰기 0): ' + String((e0 && e0.message) || e0).slice(0, 160));
-    _kindRead = false;
-    try { existing = await apiPaged(_exUrl); }
-    catch (e) { console.warn('[박스 upsert] 기존 조회 실패 — 생성 위주 진행:', e.message); }   // 포장종류 이전 경로 그대로
-  }
+  // [3판 H3 · 4판 J2] 저장 · 자동 저장은 첫 쓰기 전에 끝낸 조회 결과(pre = t50BoxSavePreflight)가 있어야 박스 단계에 들어온다 — 없으면 박스 쓰기 0(자체 조회 경로 없음).
+  if (!(pre && Array.isArray(pre.existing) && pre.shipId === state.shipment.id)) throw new Error('Boxes 첫 조회 결과 없음 — 박스 저장 중단(박스 쓰기 0 · 다시 저장)');
+  const _kindRead = pre.kindRead !== false;
+  // [4판 J2] 포장종류 필드 없음(확정) + 저장 대기 중 파레트/마대가 들어옴 = 박스 쓰기 0(필드 없음 규칙 그대로)
+  if (!_kindRead && boxRecords.some(r => (r.fields || {})['포장종류'])) throw new Error('Airtable Boxes 에 「포장종류」 필드가 없어 파레트 · 마대를 저장할 수 없습니다(박스 쓰기 0 · 관리자에게 필드 생성 요청)');
+  // [4판 J3] 박스 쓰기 직전 한 번 더 읽기 — 성공 = 그 최신 결과로 PATCH · POST · DELETE 를 정함 · 실패(어떤 오류든) = 멈추지 않고 첫 조회 결과로 진행(뒤 조회 실패로 부분 저장 0).
+  let existing, _reread = 'ok';
+  try { existing = await apiPaged(_exUrl + (_kindRead ? '&fields[]=' + encodeURIComponent('포장종류') : '')); }
+  catch (e) { _reread = 'fail'; existing = pre.existing; console.warn('[박스 upsert] 쓰기 직전 다시 읽기 실패 — 첫 조회 결과로 진행:', String((e && e.message) || e).slice(0, 160)); }
+  const _exAll = existing;
   // [2판 G2] 종류를 읽을 수 없는 레코드 = 이름이 파레트 · 마대(…-P1 · …-M1)인데 포장종류를 못 읽었거나 값이 다른 것 → 갱신 · 삭제 대상에서 뺀다(그대로 둠).
   const _nameKind = fl => { const m = /-([PpMm])\d+\s*$/.exec(String((fl || {})['박스번호'] || '')); return m ? m[1].toUpperCase() : ''; };
   const _unreadable = fl => { const nk = _nameKind(fl); return !!nk && (!_kindRead || nk !== t50KindOfField((fl || {})['포장종류'])); };
@@ -7058,6 +7056,9 @@ async function upsertBoxesByShipment(boxRecords, pre) {
   if (_held.length) { existing = existing.filter(r => !_unreadable(r.fields)); console.warn('[박스 upsert] 종류 판독 불가 레코드 그대로 둠:', _held.map(r => r.id)); }
   // 2. 순번별 기존 그룹 (중복 대비 배열) — [T-0050] 키 = 포장 접두어 + 순번(박스 = 순번 그대로)
   const _keyOf = fl => { const s = parseInt((fl || {})['박스순번']); return isNaN(s) ? null : t50KindOfField((fl || {})['포장종류']) + s; };
+  // [4판 J1] 살아 있는 목록을 다시 읽기 결과(성공일 때만)에 맞춤 — 그 결과에 없는 키 = 이미 지워진 레코드
+  const _lv = t50Live();
+  if (_reread === 'ok') { const _ek = new Set(_exAll.map(r => _keyOf(r.fields))); Object.keys(_lv).forEach(k => { if (!_ek.has(k)) delete _lv[k]; }); }
   const bySeq = {};
   existing.forEach(r => { const s = _keyOf(r.fields); if (s !== null) (bySeq[s] = bySeq[s] || []).push(r); });
   // 보존 우선순위: 현이름 키 일치 > 데이터(무게>0 or CostItems) 있음 > 첫번째
@@ -7085,10 +7086,11 @@ async function upsertBoxesByShipment(boxRecords, pre) {
   const patchIds = new Set(toPatch.map(p => p.id));
   const delIds = [...new Set(toDelete)].filter(id => !patchIds.has(id));
   const chunk = (a, n) => { const o = []; for (let i = 0; i < a.length; i += n) o.push(a.slice(i, i + n)); return o; };
-  for (const b of chunk(toPatch, 10)) { await api('PATCH', `/${TABLES.Boxes}`, { records: b, typecast: true }); await sleep(220); }
-  for (const b of chunk(toCreate, 10)) { await api('POST', `/${TABLES.Boxes}`, { records: b, typecast: true }); await sleep(220); }
-  for (const b of chunk(delIds, 10)) { await api('DELETE', `/${TABLES.Boxes}?` + b.map(id => `records[]=${encodeURIComponent(id)}`).join('&')); await sleep(220); }
-  return { patched: toPatch.length, created: toCreate.length, deleted: delIds.length, held: _held.length };
+  const _live1 = (x, id) => { const k = _keyOf(x.fields); if (k !== null) _lv[k] = { id: id || '', ship: (x.fields || {})['배송방식'] || '' }; };   // [4판 J1]
+  for (const b of chunk(toPatch, 10)) { await api('PATCH', `/${TABLES.Boxes}`, { records: b, typecast: true }); b.forEach(x => _live1(x, x.id)); await sleep(220); }
+  for (const b of chunk(toCreate, 10)) { const _r = await api('POST', `/${TABLES.Boxes}`, { records: b, typecast: true }); const _rr = (_r && _r.records) || []; b.forEach((x, i) => _live1(x, _rr[i] && _rr[i].id)); await sleep(220); }
+  for (const b of chunk(delIds, 10)) { await api('DELETE', `/${TABLES.Boxes}?` + b.map(id => `records[]=${encodeURIComponent(id)}`).join('&')); t50LiveGone(b); await sleep(220); }
+  return { patched: toPatch.length, created: toCreate.length, deleted: delIds.length, held: _held.length, reread: _reread };
 }
 
 async function saveBoxesTableAuto(pre) {   // [3판 H3] pre = 첫 쓰기 전 Boxes 조회 결과
@@ -7115,7 +7117,7 @@ async function autoSaveBox(productIds) {
       if (state._prodBaseline && state._prodBaseline[pid] != null) state._prodBaseline[pid] = _prodFingerprint(p.fields);   // [v3.2.114] 우리 박스저장 반영 → stale 가드 오작동 방지
       await sleep(120);
     }
-    await saveBoxesTableAuto(_pre);       // 박스 자동생성 유지 · [3판 H3] 첫 조회 결과 그대로
+    await saveBoxesTableAuto(_pre);       // 박스 자동생성 유지 · [3판 H3 · 4판 J3] 쓰기 직전 다시 읽기 실패 = 첫 조회 결과로
     productIds.forEach(pid => setBoxStatus(pid, 'saved'));
   } catch (e) {
     console.error('[박스 자동저장 실패]', e);
@@ -8417,8 +8419,17 @@ function renderBoxes() {
     });
   });
 
+  // [4판 J1] 화면에서 사라지는 박스 — 레코드가 아직 Airtable 에 살아 있으면 배송값 · 레코드 ID 를 기억(다시 나타나면 되돌림 · (다))
+  const _t50Lv = t50Live();
+  Object.keys(state.boxes || {}).forEach(bn => {
+    if (!boxMap[bn] && _t50Lv[bn]) { const o = state.boxes[bn] || {}; if (o.shipType) _t50Lv[bn].ship = o.shipType; if (o.recordId) _t50Lv[bn].id = o.recordId; }
+  });
   // state.boxes에서 기존 정보 보존 (cbm/kg/치수 + 배송방식·레코드ID)
   Object.keys(boxMap).forEach(bn => {
+    if (!state.boxes[bn] && _t50Lv[bn]) {   // [4판 J1 (다)] 레코드가 살아 있는 채 사라졌다 다시 나타난 키 = 기존 박스 → 원래 배송값 · 레코드 ID
+      boxMap[bn].shipType = _t50Lv[bn].ship;
+      if (_t50Lv[bn].id) boxMap[bn].recordId = _t50Lv[bn].id;
+    }
     if (state.boxes[bn]) {
       boxMap[bn].cbm = state.boxes[bn].cbm;
       boxMap[bn].kg = state.boxes[bn].kg;
@@ -8577,15 +8588,37 @@ function normalizeShipType(v) {
 //   박스마다 다른 값이 이미 저장된 사서함(state._t50ShipMixed)은 자동으로 바꾸지 않는다(경고만 · 직원이 다시 고르면 확인 뒤 바꿈).
 function t50ShipVal() { const m = getShipMethod(); return m ? normalizeShipType(m) : ''; }
 // [2판 G4 · PM 결정] 저장 · 자동 저장 · 불러오기 · 화면 갱신 = 기존 박스 값 보존. 이번 화면에서 새로 생긴 박스만 사서함 값.
-// [3판 H1] 새 박스 = 배송방식 값 없음 + 레코드 ID 없음 + 불러올 때 Boxes 에 있던 키(state._t50LoadedKeys)가 아님.
+// [3판 H1 · 4판 J1] 새 박스 = 배송방식 값 없음 + 레코드 ID 없음 + 그 키의 레코드가 Airtable 에 살아 있지 않음(t50Live).
 //   이미 저장된 박스 레코드는 배송방식이 빈 값이어도 채우지 않는다(저장 때 기존 규칙 그대로 b.shipType || '화물' = 기준).
+//   키 이력이 아니라 레코드 생애로 본다 — 자동 저장 · 저장으로 레코드가 지워진 뒤 같은 키로 다시 생긴 박스 = 새 박스 = 사서함 값.
 function t50FillNewBoxShip() {
   const v = t50ShipVal();
   if (!v) return 0;
-  const loaded = state._t50LoadedKeys || new Set();
+  const live = t50Live();
   let n = 0;
-  Object.entries(state.boxes || {}).forEach(([k, b]) => { if (b && !b.shipType && !b.recordId && !loaded.has(k)) { b.shipType = v; n++; } });
+  Object.entries(state.boxes || {}).forEach(([k, b]) => { if (b && !b.shipType && !b.recordId && !live[k]) { b.shipType = v; n++; } });
   return n;
+}
+// [4판 J1] Airtable 에 살아 있는 박스 레코드(이 화면이 아는 것) — 키 → { id, ship }. 사서함이 바뀌면 비움.
+//   넣기 = 불러오기 · 박스 PATCH/POST 성공 · 빼기 = 박스 DELETE 성공 · 쓰기 직전 다시 읽기(성공)에 없는 키.
+function t50Live(reset) {
+  const sid = (state.shipment && state.shipment.id) || '';
+  if (reset || !state._t50Live || state._t50Live.shipId !== sid) state._t50Live = { shipId: sid, m: {} };
+  return state._t50Live.m;
+}
+// [4판 J1] 박스 레코드 DELETE 성공 → 살아 있는 목록에서 뺀다. 저장 중에 같은 키가 화면에 다시 나타나 그 레코드 ID 를 되돌려 받은 박스는
+//   그 키의 레코드가 더는 없으므로 새 박스로 바꾼다(레코드 ID · 배송값 비움 → 사서함 값). 같은 키 중복분만 지워졌으면(남긴 레코드 살아 있음) 남긴 레코드 ID 로 바꿈.
+function t50LiveGone(ids) {
+  const gone = new Set(ids || []); if (!gone.size) return;
+  const live = t50Live();
+  Object.keys(live).forEach(k => { if (live[k] && gone.has(live[k].id)) delete live[k]; });
+  let n = 0;
+  Object.entries(state.boxes || {}).forEach(([k, b]) => {
+    if (!b || !b.recordId || !gone.has(b.recordId)) return;
+    if (live[k]) { b.recordId = live[k].id || undefined; return; }
+    b.recordId = undefined; b.shipType = ''; n++;
+  });
+  if (n) { t50FillNewBoxShip(); try { t50RenderShipNote(); } catch (_) {} }
 }
 // 모든 박스 = 사서함 값 — 직원이 「4. 배송방식 선택」을 직접 바꿀 때(onShipMethodChange)만 부른다.
 function t50ApplyShipToBoxes() {
@@ -12023,7 +12056,7 @@ async function saveAll(skipReload) {
     }
   }
   // [2판 G2 · G3] 쓰기 전 Boxes 확인 — 조회 오류 · (파레트/마대인데) 포장종류 필드 없음 = 저장 안 함(Products 포함 쓰기 0)
-  let _t50Pre = null;   // [3판 H3] 첫 쓰기 전 Boxes 조회 결과 — 박스 단계(5)가 그대로 씀(다시 조회 안 함)
+  let _t50Pre = null;   // [3판 H3 · 4판 J2/J3] 첫 쓰기 전 Boxes 조회 결과 — 박스 단계(5)는 쓰기 직전 다시 읽고, 실패하면 이 결과로 진행
   if (state.shipment) {
     _t50Pre = await t50BoxSavePreflight();
     if (_t50Pre.why) { document.getElementById('savedBanner').style.display = 'none'; t50SaveBlockedBanner(_t50Pre.why); state.lastSaveError = _t50Pre.why; return false; }
@@ -12378,7 +12411,7 @@ async function saveAll(skipReload) {
       log(`Boxes 저장 ${boxNums.length}건...`, 'dim');
       t50FillNewBoxShip();   // [2판 G4] 새 박스만 사서함 값 · 기존 박스 값 그대로
       const boxRecords = boxNums.map(bn => ({ fields: t50BoxRecordFields(bn, state.boxes[bn], shipmentName) }));
-      const _bx = await upsertBoxesByShipment(boxRecords, _t50Pre);   // [3판 H3] 첫 조회 결과 · [B v3.2.64] (Shipment,순번) 안정키 — 이름 변경 중복/고아 방지·자가정리
+      const _bx = await upsertBoxesByShipment(boxRecords, _t50Pre);   // [3판 H3 · 4판 J3] 첫 조회 결과(다시 읽기 실패 때) · [B v3.2.64] (Shipment,순번) 안정키 — 이름 변경 중복/고아 방지·자가정리
       log(`✓ Boxes 저장됨 (갱신 ${_bx.patched}·생성 ${_bx.created}·정리 ${_bx.deleted})`, 'ok');
     }
 
