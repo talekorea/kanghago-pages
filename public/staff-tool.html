@@ -4650,10 +4650,11 @@ function selectShipTab(key) {
 }
 
 // ========== 사서함 + 관련 데이터 로드 ==========
+// [T-0049 2판 G6] 반환값 = 로드 성공 true · 실패 false(사서함 없음 · PAT 없음 · 본체/주문/제품/박스 등 조회 오류). 화면 동작은 그대로 — 기존 호출처는 반환값을 쓰지 않는다.
 async function loadShipment(forceId) {
   const sel = document.getElementById('shipmentSelect');
   const shipmentId = (typeof forceId === 'string' && forceId) ? forceId : sel.value;   // [v3.2.98] 배치=특정 사서함 강제 로드
-  if (!shipmentId) { toastWarn('사서함을 선택하세요'); return; }
+  if (!shipmentId) { toastWarn('사서함을 선택하세요'); return false; }
 
   clearLog();
   log('데이터 로드 중...', 'info');
@@ -4676,7 +4677,7 @@ async function loadShipment(forceId) {
 
   try {
     state.pat = (document.getElementById('pat').value || '').trim();
-    if (!state.pat) { toastWarn('PAT 입력이 필요합니다'); return; }
+    if (!state.pat) { toastWarn('PAT 입력이 필요합니다'); return false; }
 
     // 스키마 패치 (HSMapping 세율 필드) — 배치 중엔 스킵(쓰기 차단·이미 점검됨)
     if (!state._batchMode) await ensureHSMappingTariffFields();
@@ -5001,10 +5002,11 @@ async function loadShipment(forceId) {
         await _autoRegisterFinalIp({ auto: true });   // 단건(_batchMode=false): 게이트 통과 시 _snapshotIp가 최종IP파일 실제 저장 / 미충족이면 보류 토스트(거짓성공 X)
       }
     } catch (e) { console.warn('[최종IP 자동저장]', e && e.message); }
-
+    return true;
   } catch (e) {
     log('오류: ' + e.message, 'err');
     console.error(e);
+    return false;
   }
 }
 
@@ -15649,6 +15651,7 @@ async function downloadBatchFreightInvoice() {
   catch (e) { toastError && toastError('ZIP 라이브러리 로드 실패 — 인터넷 확인'); return; }
   const zip = new JSZip();
   const done = [], skipped = [];
+  const _prevBatchMode = state._batchMode;   // [T-0049 2판 G5] 복원까지 읽기 전용 · 끝나면 원래 값으로
   state._batchMode = true; state._batchWriteBlocked = 0;
   _batchProgress.show('해운비 인보이스 일괄');
   try {
@@ -15658,7 +15661,9 @@ async function downloadBatchFreightInvoice() {
       _batchProgress.step(`해운비 인보이스 만드는 중… — ${r.mailbox}`, i + 1, rows.length);
       try {
         if (String(r.통관트랙 || '').trim() === '전자상거래') { skipped.push({ mb: r.mailbox, reason: '전자상거래 사서함 — 해운비 인보이스 대상 아님' }); continue; }
-        await loadShipment(r.id);
+        // [T-0049 2판 G6] 로드 성공 + 요청한 사서함 ID 일치일 때만 PDF — 실패하면 직전 사서함 상태로 만들지 않고 누락 1건
+        const _loaded = await loadShipment(r.id);
+        if (_loaded !== true || !state.shipment || state.shipment.id !== r.id) { skipped.push({ mb: r.mailbox, reason: '사서함 불러오기 실패 — 조회 오류(다시 시도)' }); continue; }
         await _ensureRatesForBatch();   // Basis 계산용 화면 환율만(무저장)
         const d = t49FreightInvoiceData();
         if (d.block) { skipped.push({ mb: r.mailbox, reason: d.block }); continue; }
@@ -15668,9 +15673,13 @@ async function downloadBatchFreightInvoice() {
       } catch (e) { skipped.push({ mb: r.mailbox, reason: '오류 ' + (e.message || '') }); }
     }
   } finally {
-    state._batchMode = false;
+    // [T-0049 2판 G5] 작업 사서함 복원도 _batchMode(쓰기 차단 · 스키마 점검 건너뜀 · 최종IP 자동등록 건너뜀) 안에서 — 복원 뒤 원래 값으로
     _batchProgress.step('작업 사서함 복원 중…');
-    if (origShipId) { try { await loadShipment(origShipId); } catch (e) {} }
+    let _restoreOk = true;
+    try { if (origShipId) _restoreOk = (await loadShipment(origShipId)) === true; }
+    catch (e) { _restoreOk = false; }
+    finally { state._batchMode = !!_prevBatchMode; }
+    if (!_restoreOk && typeof toastWarn === 'function') toastWarn('작업 사서함 복원 실패 — 사서함을 다시 선택하세요', { title: '📄 해운비 인보이스 일괄' });
     if (loadingEl) loadingEl.textContent = '';
     _batchProgress.hide();
   }
