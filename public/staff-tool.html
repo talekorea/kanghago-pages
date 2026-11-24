@@ -6487,7 +6487,7 @@ function t50KindOf(key) { const m = /^\s*([PpMm])/.exec(String(key == null ? '' 
 function t50KindInfo(k) { return T50_KINDS.find(x => x.p === k) || T50_KINDS[0]; }
 function t50KindOfField(v) { const s = String(v == null ? '' : v).trim(); const x = T50_KINDS.find(k => k.field && k.field === s); return x ? x.p : ''; }
 function t50Seq(key) { return parseInt(String(key).replace(/^\s*[PpMm]/, ''), 10); }
-function t50StripKind(s) { const k = t50KindOf(s); return k ? String(s).replace(new RegExp(k, 'gi'), '').trim() : String(s == null ? '' : s).trim(); }
+function t50StripKind(s) { return String(s == null ? '' : s).replace(/[PpMm]/g, '').trim(); }   // [2판 G1] 접두어 전부 제거(섞인 칸도 버튼으로 한 종류로)
 // 정렬 — 박스 → 파레트 → 마대, 종류 안은 번호. 둘 다 박스(숫자)면 기존 비교(parseInt 차) 그대로.
 function t50BoxKeyCmp(a, b) {
   const ka = t50KindOf(a), kb = t50KindOf(b);
@@ -6495,23 +6495,67 @@ function t50BoxKeyCmp(a, b) {
   const d = T50_KINDS.findIndex(x => x.p === ka) - T50_KINDS.findIndex(x => x.p === kb);
   return d || (t50Seq(a) - t50Seq(b));
 }
+// [2판 G2] 「Boxes.포장종류 필드 없음」으로 확정된 오류만 true(Airtable 422 UNKNOWN_FIELD_NAME + 필드 이름). 503 · 429 · 401/403 · 네트워크 = false.
+function t50IsKindFieldMissing(e) {
+  const m = String((e && e.message) || e || '');
+  return /UNKNOWN_FIELD_NAME/.test(m) && (m.includes('포장종류') || /\\u[dD]3[eE][cC]\\u[cC]7[aA]5/.test(m));
+}
+// [2판 G2 · G3] 저장 전 Boxes 확인(GET 1회 · 쓰기 전) — '' = 진행 · 그 밖 = 저장 안 함 사유.
+//   조회 오류(503 · 429 · 권한 등) = 중단 · 포장종류 필드 없음 + 파레트/마대 있음 = 중단(Products 포함 쓰기 0) · 필드 없음 + 박스만 = 진행(기존 그대로).
+async function t50BoxSavePreflight() {
+  if (!state.shipment) return '';
+  const keys = Object.keys(state.boxes || {});
+  if (!keys.length) return '';
+  const shipName = state.shipment.fields['사서함'] || '';
+  const url = `/${TABLES.Boxes}?filterByFormula=${encodeURIComponent(`SEARCH('${shipName}',ARRAYJOIN({Shipment}))`)}&fields[]=박스순번&fields[]=${encodeURIComponent('포장종류')}`;
+  try { await apiPaged(url); return ''; }
+  catch (e) {
+    if (t50IsKindFieldMissing(e)) return keys.some(k => t50KindOf(k)) ? 'Airtable Boxes 에 「포장종류」 필드가 없어 파레트 · 마대를 저장할 수 없습니다(관리자에게 필드 생성 요청)' : '';
+    return 'Boxes 조회 실패 — ' + String((e && e.message) || e).slice(0, 160) + ' (잠시 후 다시 저장)';
+  }
+}
+function t50SaveBlockedBanner(why) {   // 저장 시작 전 막힘 = 빨간 배너(쓰기 0)
+  try {
+    const eb = document.getElementById('saveErrorBanner'), et = document.getElementById('saveErrorText'), eh = document.getElementById('saveErrorHint');
+    if (eb && et) { et.textContent = '저장 안 함 — 아무것도 저장하지 않았습니다.'; if (eh) eh.textContent = why; eb.style.display = 'block'; }
+  } catch (_) {}
+  if (typeof toastError === 'function') toastError(why, { title: '⛔ 저장 안 함' });
+  try { log('⛔ 저장 안 함 — ' + why, 'err'); } catch (_) {}
+}
 // Boxes 레코드 → 화면 박스 키
 function t50KeyOfRecord(bf) { const s = String((bf || {})['박스순번'] || ''); return s ? t50KindOfField((bf || {})['포장종류']) + s : ''; }
 // 주문(그룹) 안 포장 종류 — 박스번호가 있는 제품만. 2개 이상 = 섞임.
 function t50OrderKinds(gk) {
   const ks = new Set();
-  (state.products || []).forEach(p => { const f = p.fields || {}; if (groupKeyOf(f['상품ID']) !== gk) return; const raw = String(f['박스번호'] || '').trim(); if (raw && parseBoxNumbers(raw).length) ks.add(t50KindOf(raw)); });
+  (state.products || []).forEach(p => { const f = p.fields || {}; if (groupKeyOf(f['상품ID']) !== gk) return; const raw = String(f['박스번호'] || '').trim(); if (raw) parseBoxNumbers(raw).forEach(k => ks.add(t50KindOf(k))); });   // [2판 G1] 칸 안 모든 번호의 종류
   return ks;
 }
 function t50MixedOrders() {
   const gks = [...new Set((state.products || []).map(p => groupKeyOf(((p.fields || {})['상품ID']))))];
   return gks.filter(gk => t50OrderKinds(gk).size > 1);
 }
-function t50MixedBlock(where) {   // 섞인 주문이 있으면 경고하고 true(= 저장하지 않음)
+// [2판 G1] 박스번호 칸 문제(형식 오류 · 한 칸 종류 섞임) — 제품마다
+function t50CellIssues() {
+  const out = [];
+  (state.products || []).forEach(p => { const f = p.fields || {}; const why = t50CellIssue(f['박스번호']); if (why) out.push({ pid: p.id, sid: String(f['상품ID'] || p.id), raw: String(f['박스번호'] || ''), why }); });
+  return out;
+}
+function t50MarkCellIssues() {   // 화면 표시 — 문제 칸 빨간 테두리 + 사유(title)
+  document.querySelectorAll('#productsBody input[data-field="박스번호"]').forEach(inp => {
+    const why = t50CellIssue(inp.value);
+    inp.style.outline = why ? '2px solid #c0392b' : '';
+    inp.title = why ? ('⛔ 저장 안 됨 — ' + why) : '';
+  });
+}
+function t50MixedBlock(where) {   // 섞인 주문 · 박스번호 칸 문제가 있으면 경고하고 true(= 저장하지 않음)
   const mx = t50MixedOrders();
-  if (!mx.length) return false;
-  const msg = `한 주문 안에 박스 · 파레트 · 마대가 섞여 있습니다 — 저장하지 않았습니다.\n주문: ${mx.join(', ')}\n주문 머리줄의 포장 버튼으로 한 종류로 맞춘 뒤 다시 저장하세요.`;
-  if (typeof toastWarn === 'function') toastWarn(msg, { title: '⛔ 포장 종류 섞임' + (where ? ' · ' + where : ''), duration: 10000 });
+  const ci = t50CellIssues();
+  if (!mx.length && !ci.length) return false;
+  try { t50MarkCellIssues(); } catch (e) {}
+  const msg = (ci.length ? `박스번호 칸을 해석할 수 없습니다 — 저장하지 않았습니다.\n${ci.slice(0, 8).map(c => `${c.sid} 「${c.raw}」: ${c.why}`).join('\n')}${ci.length > 8 ? `\n외 ${ci.length - 8}건` : ''}\n` : '')
+    + (mx.length ? `한 주문 안에 박스 · 파레트 · 마대가 섞여 있습니다 — 저장하지 않았습니다.\n주문: ${mx.join(', ')}\n` : '')
+    + `한 칸은 한 종류로(예: 1-3 · P1-2 · M1,3) 고치거나 주문 머리줄의 포장 버튼으로 맞춘 뒤 다시 저장하세요.`;
+  if (typeof toastWarn === 'function') toastWarn(msg, { title: '⛔ ' + (ci.length ? '박스번호 확인' : '포장 종류 섞임') + (where ? ' · ' + where : ''), duration: 10000 });
   try { log('⛔ ' + msg.replace(/\n/g, ' '), 'err'); } catch (e) {}
   return true;
 }
@@ -6521,10 +6565,42 @@ function t50MixedBlock(where) {   // 섞인 주문이 있으면 경고하고 tru
 // "1-3" → ["1","2","3"]
 // "1,2,5" → ["1","2","5"]
 // 빈 값 → []
-// [T-0050] "P1" → ["P1"] · "P1-2" → ["P1","P2"] · "M1,3"(= "M1,M3") → ["M1","M3"]. 접두어 없는 값은 아래 기존 경로 그대로.
+// [T-0050] "P1" → ["P1"] · "P1-2" → ["P1","P2"] · "M1,3"(= "M1,M3") → ["M1","M3"]. P · M 글자가 없는 값은 아래 기존 경로 그대로.
+// [2판 G1] P · M 이 들어 있으면 칸 전체를 토큰마다 읽는다 — 칸 종류 = 첫 토큰 종류 · 접두어 없는 뒤 토큰 = 그 종류 · 다른 접두어 = 섞임(번호는 버리지 않고 모두 돌려줌 · 저장은 t50MixedBlock 이 막음).
+function t50ParseCell(s) {
+  const out = { keys: [], kinds: new Set(), bad: [] };
+  let cellKind = null;
+  String(s == null ? '' : s).split(',').map(x => x.trim()).filter(Boolean).forEach(tok => {
+    const m = /^([PpMm]?)\s*(\d+)\s*(?:-\s*([PpMm]?)\s*(\d+))?$/.exec(tok);
+    if (!m) { out.bad.push(tok); return; }
+    const k1 = m[1].toUpperCase();
+    if (cellKind === null) cellKind = k1;
+    const k = k1 || cellKind;
+    out.kinds.add(k);
+    if (m[3]) out.kinds.add(m[3].toUpperCase());
+    const a = parseInt(m[2], 10), b = m[4] != null ? parseInt(m[4], 10) : a;
+    for (let i = Math.min(a, b); i <= Math.max(a, b); i++) out.keys.push(k + i);
+  });
+  out.keys = [...new Set(out.keys)];
+  return out;
+}
+// 칸 문제 — '' = 정상 · 그 밖 = 사유. 숫자만 있는 칸은 기존 파서가 버리던 토큰만 형식 오류로 본다(기존에 읽히던 값은 그대로 정상).
+function t50CellIssue(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  let bad, kinds;
+  if (/[PpMm]/.test(s)) { const r = t50ParseCell(s); bad = r.bad; kinds = r.kinds; }
+  else {
+    bad = s.split(',').map(x => x.trim()).filter(Boolean).filter(part => part.includes('-') ? part.split('-').map(x => parseInt(x.trim())).slice(0, 2).some(n => isNaN(n)) : !/^\d+$/.test(part));
+    kinds = new Set(['']);
+  }
+  if (bad.length) return `형식 오류(${bad.join(' · ')})`;
+  if (kinds.size > 1) return `한 칸에 포장 종류 섞임(${[...kinds].map(k => t50KindInfo(k).ko).join(' · ')})`;
+  return '';
+}
 function parseBoxNumbers(s) {
   if (!s) return [];
-  { const _k = t50KindOf(s); if (_k) return parseBoxNumbers(t50StripKind(s)).map(n => _k + n); }
+  if (/[PpMm]/.test(String(s))) return t50ParseCell(s).keys;
   const parts = s.split(',').map(x => x.trim()).filter(Boolean);
   const result = [];
   for (const part of parts) {
@@ -6618,6 +6694,7 @@ async function splitProductRow(pid) {
   const f = p.fields || {};
   const sid = String(f['상품ID'] || '');
   const origBoxRaw = String(f['박스번호'] || '').trim();
+  { const _why = t50CellIssue(origBoxRaw); if (_why) { alert(`박스번호 「${origBoxRaw}」 — ${_why}\n한 종류로 고친 뒤 나누세요(쓰기 없음).`); return; } }   // [2판 G1]
   const _bk = t50KindOf(origBoxRaw);   // [T-0050] 파레트 · 마대 = 같은 접두어로 나눔(숫자만 = 기존 그대로)
   const origNums = parseBoxNumbers(origBoxRaw).map(n => t50Seq(n)).filter(n => !isNaN(n));
   if (origNums.length < 2) { toastWarn && toastWarn(`박스가 2개 이상이어야 분할 가능합니다 (현재: ${origBoxRaw || '없음'})`); return; }
@@ -6760,11 +6837,13 @@ async function permanentDeleteProduct(pid) {
     const parent = state.products.find(x => String((x.fields || {})['상품ID']) === parentSid && !x._isNew);
     if (parent) {
       const pf = parent.fields;
+      const _cellWhy = t50CellIssue(pf['박스번호']) || t50CellIssue(f['박스번호']);   // [2판 G1] 형식 오류 · 섞임 = 부모 박스 복원 쓰기 안 함
       const _pk = t50KindOf(pf['박스번호'] || '') || t50KindOf(f['박스번호'] || '');   // [T-0050] 부모 종류(같은 주문 = 같은 종류)
       const pb = new Set(parseBoxNumbers(pf['박스번호'] || '').map(n => t50Seq(n)).filter(n => !isNaN(n)));
       parseBoxNumbers(f['박스번호'] || '').forEach(n => { const i = t50Seq(n); if (!isNaN(i)) pb.add(i); });
       const _nb = _boxNumsToStr([...pb]); const newBox = _nb ? _pk + _nb : '';
-      if (newBox !== String(pf['박스번호'] || '')) {
+      if (_cellWhy) { toastWarn && toastWarn(`부모 ${parentSid} 박스 복원 건너뜀 — 박스번호 ${_cellWhy}(수동 확인)`); }
+      else if (newBox !== String(pf['박스번호'] || '')) {
         try {
           await api('PATCH', `/${TABLES.Products}/${parent.id}`, { fields: { '박스번호': newBox }, typecast: true });
           pf['박스번호'] = newBox;
@@ -6944,11 +7023,21 @@ async function upsertBoxesByShipment(boxRecords) {
   // 1. 현 Shipment 링크 박스 전수 조회
   let existing = [];
   const _exUrl = `/${TABLES.Boxes}?filterByFormula=${encodeURIComponent(`SEARCH('${shipName}',ARRAYJOIN({Shipment}))`)}&fields[]=박스순번&fields[]=박스번호&fields[]=무게KG&fields[]=부피CBM&fields[]=CostItems`;
-  try {
-    // [T-0050] 포장종류 함께 조회(파레트 1 ≠ 박스 1). 필드가 아직 없으면(스키마 추가 전) 기존 조회 그대로 = 전부 박스.
-    try { existing = await apiPaged(_exUrl + '&fields[]=' + encodeURIComponent('포장종류')); }
-    catch (e0) { existing = await apiPaged(_exUrl); }
-  } catch (e) { console.warn('[박스 upsert] 기존 조회 실패 — 생성 위주 진행:', e.message); }
+  // [T-0050] 포장종류 함께 조회(파레트 1 ≠ 박스 1). 필드가 아직 없으면(스키마 추가 전) 기존 조회 그대로 = 전부 박스.
+  // [2판 G2] 다시 읽기는 「포장종류 필드 없음」 확정 오류에만. 그 밖 조회 오류 = 박스 저장 중단(쓰기 0 · throw → 저장 실패 배너).
+  let _kindRead = true;
+  try { existing = await apiPaged(_exUrl + '&fields[]=' + encodeURIComponent('포장종류')); }
+  catch (e0) {
+    if (!t50IsKindFieldMissing(e0)) throw new Error('Boxes 기존 조회 실패 — 박스 저장 중단(박스 쓰기 0): ' + String((e0 && e0.message) || e0).slice(0, 160));
+    _kindRead = false;
+    try { existing = await apiPaged(_exUrl); }
+    catch (e) { console.warn('[박스 upsert] 기존 조회 실패 — 생성 위주 진행:', e.message); }   // 포장종류 이전 경로 그대로
+  }
+  // [2판 G2] 종류를 읽을 수 없는 레코드 = 이름이 파레트 · 마대(…-P1 · …-M1)인데 포장종류를 못 읽었거나 값이 다른 것 → 갱신 · 삭제 대상에서 뺀다(그대로 둠).
+  const _nameKind = fl => { const m = /-([PpMm])\d+\s*$/.exec(String((fl || {})['박스번호'] || '')); return m ? m[1].toUpperCase() : ''; };
+  const _unreadable = fl => { const nk = _nameKind(fl); return !!nk && (!_kindRead || nk !== t50KindOfField((fl || {})['포장종류'])); };
+  const _held = existing.filter(r => _unreadable(r.fields));
+  if (_held.length) { existing = existing.filter(r => !_unreadable(r.fields)); console.warn('[박스 upsert] 종류 판독 불가 레코드 그대로 둠:', _held.map(r => r.id)); }
   // 2. 순번별 기존 그룹 (중복 대비 배열) — [T-0050] 키 = 포장 접두어 + 순번(박스 = 순번 그대로)
   const _keyOf = fl => { const s = parseInt((fl || {})['박스순번']); return isNaN(s) ? null : t50KindOfField((fl || {})['포장종류']) + s; };
   const bySeq = {};
@@ -6981,7 +7070,7 @@ async function upsertBoxesByShipment(boxRecords) {
   for (const b of chunk(toPatch, 10)) { await api('PATCH', `/${TABLES.Boxes}`, { records: b, typecast: true }); await sleep(220); }
   for (const b of chunk(toCreate, 10)) { await api('POST', `/${TABLES.Boxes}`, { records: b, typecast: true }); await sleep(220); }
   for (const b of chunk(delIds, 10)) { await api('DELETE', `/${TABLES.Boxes}?` + b.map(id => `records[]=${encodeURIComponent(id)}`).join('&')); await sleep(220); }
-  return { patched: toPatch.length, created: toCreate.length, deleted: delIds.length };
+  return { patched: toPatch.length, created: toCreate.length, deleted: delIds.length, held: _held.length };
 }
 
 async function saveBoxesTableAuto() {
@@ -6989,14 +7078,15 @@ async function saveBoxesTableAuto() {
   const shipmentName = state.shipment.fields['사서함'];
   const boxNums = Object.keys(state.boxes || {}).sort(t50BoxKeyCmp);
   if (!boxNums.length) return;
-  t50ApplyShipToBoxes();   // [T-0050]
+  t50FillNewBoxShip();   // [2판 G4] 새 박스만 사서함 값 · 기존 박스 값 그대로
   const boxRecords = boxNums.map(bn => ({ fields: t50BoxRecordFields(bn, state.boxes[bn] || {}, shipmentName) }));
   await upsertBoxesByShipment(boxRecords);   // [B v3.2.64] (Shipment,순번) 안정키 — 이름 변경 중복/고아 방지
 }
 // 박스번호만 자동 저장: 해당 제품 Products.박스번호 PATCH(다른 필드 안 건드림) + Boxes 자동생성 1회
 async function autoSaveBox(productIds) {
   if (!Array.isArray(productIds) || !productIds.length) return;
-  if (t50MixedBlock('박스 자동 저장')) { productIds.forEach(pid => setBoxStatus(pid, 'error', '포장 종류 섞임')); return; }   // [T-0050]
+  if (t50MixedBlock('박스 자동 저장')) { productIds.forEach(pid => setBoxStatus(pid, 'error', '박스번호 확인 · 포장 종류 섞임')); return; }   // [T-0050] · [2판 G1]
+  { const _pre = await t50BoxSavePreflight(); if (_pre) { productIds.forEach(pid => setBoxStatus(pid, 'error', _pre)); if (typeof toastError === 'function') toastError(_pre, { title: '⛔ 박스 자동 저장 안 함' }); return; } }   // [2판 G2 · G3] 쓰기 0
   productIds.forEach(pid => setBoxStatus(pid, 'saving'));
   try {
     for (const pid of productIds) {
@@ -7114,7 +7204,7 @@ async function _signalStaffDone() {
 }
 
 function applyGroupBox(gk, value) {
-  { const _k = t50CurKind(gk); if (_k && !t50KindOf(value)) value = _k + t50StripKind(value); }   // [T-0050] 파레트 · 마대 주문 = 숫자 앞에 P · M
+  { const _k = t50CurKind(gk); if (_k && !/[PpMm]/.test(String(value))) value = _k + String(value).trim(); }   // [T-0050] 파레트 · 마대 주문 = 숫자 앞에 P · M · [2판 G1] P · M 이 들어 있으면 그대로(섞임은 화면 표시 · 저장 막음)
   const sel = _grpSel(gk);
   const rows = document.querySelectorAll(`#productsBody tr[data-group="${sel}"]`);
   const pids = [];
@@ -8321,7 +8411,8 @@ function renderBoxes() {
     }
   });
   state.boxes = boxMap;
-  t50ApplyShipToBoxes();   // [T-0050] 사서함 배송방식 → 모든 박스(박스마다 다른 값이 저장된 사서함은 건드리지 않음)
+  t50FillNewBoxShip();   // [2판 G4] 새 박스만 사서함 배송방식 · 기존 박스 값은 그대로(바꾸는 건 직원이 「4. 배송방식 선택」을 직접 바꿀 때만)
+  try { t50MarkCellIssues(); } catch (e) {}   // [2판 G1] 박스번호 칸 문제 표시
 
   const sortedNums = Object.keys(boxMap).sort(t50BoxKeyCmp);
   const shipmentName = state.shipment ? state.shipment.fields['사서함'] : 'AP';
@@ -8466,6 +8557,15 @@ function normalizeShipType(v) {
 //   박스 값은 기존 규칙(normalizeShipType) 그대로: 택배 → 택배 · 화물 · 밀크런 → 화물(밀크런 사서함 박스는 지금도 화물로 저장됨).
 //   박스마다 다른 값이 이미 저장된 사서함(state._t50ShipMixed)은 자동으로 바꾸지 않는다(경고만 · 직원이 다시 고르면 확인 뒤 바꿈).
 function t50ShipVal() { const m = getShipMethod(); return m ? normalizeShipType(m) : ''; }
+// [2판 G4 · PM 결정] 저장 · 자동 저장 · 불러오기 · 화면 갱신 = 기존 박스 값 보존. 배송방식 값이 아직 없는 새 박스만 사서함 값.
+function t50FillNewBoxShip() {
+  const v = t50ShipVal();
+  if (!v) return 0;
+  let n = 0;
+  Object.values(state.boxes || {}).forEach(b => { if (b && !b.shipType) { b.shipType = v; n++; } });
+  return n;
+}
+// 모든 박스 = 사서함 값 — 직원이 「4. 배송방식 선택」을 직접 바꿀 때(onShipMethodChange)만 부른다.
 function t50ApplyShipToBoxes() {
   if (state._t50ShipMixed) return 0;
   const v = t50ShipVal();
@@ -8478,10 +8578,13 @@ function t50RenderShipNote() {
   const el = document.getElementById('t50ShipNote');
   if (!el) return;
   const m = getShipMethod();
-  if (state._t50ShipMixed) {
-    const cnt = {}; Object.values(state.boxes || {}).forEach(b => { const v = (b && b.shipType) || '화물'; cnt[v] = (cnt[v] || 0) + 1; });
+  const v = t50ShipVal();
+  const _bx = Object.values(state.boxes || {});
+  const _diff = v ? _bx.filter(b => ((b && b.shipType) || '화물') !== v).length : 0;   // [2판 G4] 사서함과 다른 박스
+  if (state._t50ShipMixed || _diff) {
+    const cnt = {}; _bx.forEach(b => { const x = (b && b.shipType) || '화물'; cnt[x] = (cnt[x] || 0) + 1; });
     el.style.color = '#c0392b';
-    el.textContent = `⚠ 이 사서함은 박스마다 다른 배송방식이 저장돼 있습니다(${Object.keys(cnt).map(k => k + ' ' + cnt[k]).join(' · ')}) — 자동으로 바꾸지 않습니다. 「4. 배송방식 선택」에서 다시 고르면 모든 박스를 그 값으로 바꿀지 묻습니다.`;
+    el.textContent = `⚠ 사서함과 다름 — 사서함 배송방식 ${m || '미선택'}${v && m !== v ? `(박스 값 ${v})` : ''} · 저장된 박스: ${Object.keys(cnt).map(k => k + ' ' + cnt[k]).join(' · ')}. 저장 · 자동 저장 · 불러오기로는 바꾸지 않습니다(박스 값 그대로). 「4. 배송방식 선택」에서 직접 고르면 모든 박스를 그 값으로 바꿉니다${state._t50ShipMixed ? '(박스마다 다르면 확인 뒤)' : ''}.`;
     return;
   }
   el.style.color = '#1B5E9A';
@@ -11897,6 +12000,11 @@ async function saveAll(skipReload) {
       }
     }
   }
+  // [2판 G2 · G3] 쓰기 전 Boxes 확인 — 조회 오류 · (파레트/마대인데) 포장종류 필드 없음 = 저장 안 함(Products 포함 쓰기 0)
+  if (state.shipment) {
+    const _pre = await t50BoxSavePreflight();
+    if (_pre) { document.getElementById('savedBanner').style.display = 'none'; t50SaveBlockedBanner(_pre); state.lastSaveError = _pre; return false; }
+  }
   log('━━━━━━━━━━━━━━━━━━━━━━━━━━', 'dim');
   log('저장 시작...', 'info');
   document.getElementById('savedBanner').style.display = 'none';
@@ -12245,7 +12353,7 @@ async function saveAll(skipReload) {
     const boxNums = Object.keys(state.boxes).sort(t50BoxKeyCmp);
     if (boxNums.length) {
       log(`Boxes 저장 ${boxNums.length}건...`, 'dim');
-      t50ApplyShipToBoxes();   // [T-0050] 사서함 배송방식 → 모든 박스(박스마다 다른 값 저장 사서함 = 그대로)
+      t50FillNewBoxShip();   // [2판 G4] 새 박스만 사서함 값 · 기존 박스 값 그대로
       const boxRecords = boxNums.map(bn => ({ fields: t50BoxRecordFields(bn, state.boxes[bn], shipmentName) }));
       const _bx = await upsertBoxesByShipment(boxRecords);   // [B v3.2.64] (Shipment,순번) 안정키 — 이름 변경 중복/고아 방지·자가정리
       log(`✓ Boxes 저장됨 (갱신 ${_bx.patched}·생성 ${_bx.created}·정리 ${_bx.deleted})`, 'ok');
@@ -19676,10 +19784,14 @@ function t50MarkRange(base, seqs, kinds) {
   return `${base}-${parts.join(',')}`;
 }
 // Boxes 조회 URL 에 포장종류 · 치수를 더해 읽고, 필드가 아직 없으면(스키마 추가 전) 원래 URL 로 다시 읽는다(= 전부 박스).
+// [2판 G2] 다시 읽기는 「포장종류 필드 없음」으로 확정된 오류(422 UNKNOWN_FIELD_NAME)일 때만 — 503 · 429 · 권한 등은 그대로 오류(호출처 기존 처리).
 async function t50FetchBoxes(url, extra) {
   const add = (extra || ['포장종류']).map(n => '&fields[]=' + encodeURIComponent(n)).join('');
   try { return await apiPaged(url + add); }
-  catch (e) { return await apiPaged(url + (extra || ['포장종류']).filter(n => n !== '포장종류').map(n => '&fields[]=' + encodeURIComponent(n)).join('')); }
+  catch (e) {
+    if (!t50IsKindFieldMissing(e)) throw e;
+    return await apiPaged(url + (extra || ['포장종류']).filter(n => n !== '포장종류').map(n => '&fields[]=' + encodeURIComponent(n)).join(''));
+  }
 }
 
 // [v3.2.69] 운송사/택배사 배차 manifest 다운로드 (공용 함수 + forCourier 플래그 — 필터·평균행만 차이).
