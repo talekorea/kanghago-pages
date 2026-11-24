@@ -6519,14 +6519,15 @@ function t50BoxExistingUrl() {
 }
 async function t50BoxSavePreflight() {
   if (!state.shipment) return { why: '' };
+  const shipId = state.shipment.id;   // [5판 K1 ②] 조회한 사서함 = 조회 시작 때 사서함(조회 중 사서함 전환 → 박스 단계가 다른 사서함으로 알아보고 쓰기 0)
   const keys = Object.keys(state.boxes || {});   // [4판 J2] 박스 표가 비어 있어도 조회한다(저장 대기 중 번호가 들어와도 박스 단계가 이 결과를 씀)
   const url = t50BoxExistingUrl();
   const fail = e => ({ why: 'Boxes 조회 실패 — ' + String((e && e.message) || e).slice(0, 160) + ' (잠시 후 다시 저장)' });
-  try { return { why: '', existing: await apiPaged(url + '&fields[]=' + encodeURIComponent('포장종류')), kindRead: true, shipId: state.shipment.id }; }
+  try { return { why: '', existing: await apiPaged(url + '&fields[]=' + encodeURIComponent('포장종류')), kindRead: true, shipId }; }
   catch (e) {
     if (!t50IsKindFieldMissing(e)) return fail(e);
     if (keys.some(k => t50KindOf(k))) return { why: 'Airtable Boxes 에 「포장종류」 필드가 없어 파레트 · 마대를 저장할 수 없습니다(관리자에게 필드 생성 요청)' };
-    try { return { why: '', existing: await apiPaged(url), kindRead: false, shipId: state.shipment.id }; }
+    try { return { why: '', existing: await apiPaged(url), kindRead: false, shipId }; }
     catch (e2) { return fail(e2); }
   }
 }
@@ -7102,8 +7103,26 @@ async function saveBoxesTableAuto(pre) {   // [3판 H3] pre = 첫 쓰기 전 Box
   const boxRecords = boxNums.map(bn => ({ fields: t50BoxRecordFields(bn, state.boxes[bn] || {}, shipmentName) }));
   await upsertBoxesByShipment(boxRecords, pre);   // [B v3.2.64] (Shipment,순번) 안정키 — 이름 변경 중복/고아 방지
 }
+// [5판 K1] 같은 탭에서 박스를 쓰는 저장(박스 자동 저장 · 전체 저장)은 한 번에 하나만 — 뒤에 온 저장은 앞 저장이 끝난 뒤(성공 · 실패 · 예외 모두)
+//   첫 조회부터 시작한다(그때의 화면 값). 앞이 예외로 끝나도 줄은 이어진다(교착 0). 기다리는 동안 사서함이 바뀌면 그 저장은 쓰기 0 으로 끝낸다.
+let _t50SaveChain = Promise.resolve();
+function t50SaveSerial(label, fn, skipRet) {
+  const sid = (state.shipment && state.shipment.id) || '';
+  const run = _t50SaveChain.then(() => {
+    if (((state.shipment && state.shipment.id) || '') !== sid) {
+      const why = `${label} 취소 — 기다리는 동안 사서함이 바뀌었습니다(쓰기 0 · 그 사서함을 다시 열어 저장하세요)`;
+      try { log('⛔ ' + why, 'err'); } catch (_) {}
+      if (typeof toastWarn === 'function') toastWarn(why, { title: '⚠ 저장 취소' });
+      return skipRet;
+    }
+    return fn();
+  });
+  _t50SaveChain = run.catch(() => {});
+  return run;
+}
 // 박스번호만 자동 저장: 해당 제품 Products.박스번호 PATCH(다른 필드 안 건드림) + Boxes 자동생성 1회
-async function autoSaveBox(productIds) {
+function autoSaveBox(productIds) { return t50SaveSerial('박스 자동 저장', () => _t50AutoSaveBoxRun(productIds), undefined); }   // [5판 K1]
+async function _t50AutoSaveBoxRun(productIds) {
   if (!Array.isArray(productIds) || !productIds.length) return;
   if (t50MixedBlock('박스 자동 저장')) { productIds.forEach(pid => setBoxStatus(pid, 'error', '박스번호 확인 · 포장 종류 섞임')); return; }   // [T-0050] · [2판 G1]
   const _pre = await t50BoxSavePreflight();   // [2판 G2 · G3 · 3판 H3] 첫 쓰기 전 Boxes 조회 — 실패 = 쓰기 0 · 성공 = 박스 단계가 그 결과를 씀
@@ -12017,7 +12036,8 @@ async function fetchOfficialRates(forceOverwrite) {
 }
 
 // ========== 저장 ==========
-async function saveAll(skipReload) {
+function saveAll(skipReload) { return t50SaveSerial('저장', () => _t50SaveAllRun(skipReload), false); }   // [5판 K1] 박스 쓰는 저장 한 줄 세우기
+async function _t50SaveAllRun(skipReload) {
   if (state.shipment && t50MixedBlock('저장')) return false;   // [v3.2.259 T-0050] 한 주문 안 박스 · 파레트 · 마대 섞임 = 경고 · 저장 0
   // [v3.2.114] ★stale-overwrite 가드 — 로드 이후 타 세션이 통관/청구 필드(수량·적용FTA·박스번호·단가USD·합계CNY·영문명·재질·HS)를 바꿨으면
   //   옛 스냅샷으로 덮어쓰지 않도록 저장 차단. 수동 저장(!skipReload)에만 적용(자동저장은 가드 생략).
