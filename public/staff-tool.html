@@ -7105,7 +7105,10 @@ async function saveBoxesTableAuto(pre, tg) {   // [3판 H3] pre = 첫 쓰기 전
 // [6판 L1] 박스 쓰기 직전 — 배송방식만은 화면이 대상일 때 지금 화면 값(「4. 배송방식 선택」 직접 변경 = 그 자체로 바로 저장되는 최신 값 · 시작 때 값으로 되덮지 않음).
 //   키 · 무게 · CBM · 치수 = 시작 때 고정 그대로. 화면이 다른 사서함이면 시작 때 값 그대로.
 function t50BoxRecordsNow(tg) {
-  if (!t50OnShip(tg.id)) return tg.boxRecords;
+  if (!t50OnShip(tg.id)) {   // [7판 M2] 화면이 바뀐 뒤 — 저장 시작 뒤 그 사서함에서 「4. 배송방식」 직접 변경이 있었으면 그 값(지연 저장이 그 사서함 박스에 쓴 값과 같게)
+    const ss = _t50ShipSet[tg.id];
+    return (ss && ss.n > (tg.shipSeq0 || 0)) ? tg.boxRecords.map(r => r.fields['배송방식'] === ss.v ? r : { fields: Object.assign({}, r.fields, { '배송방식': ss.v }) }) : tg.boxRecords;
+  }
   return tg.boxRecords.map((r, i) => { const b = (state.boxes || {})[tg.boxKeys[i]]; return (b && b.shipType && b.shipType !== r.fields['배송방식']) ? { fields: Object.assign({}, r.fields, { '배송방식': b.shipType }) } : r; });
 }
 // [6판 L1] 저장 대상 · 입력 고정 — 저장이 실행을 시작할 때(첫 await 전) 사서함(레코드 ID · 이름) · 제품 · 박스 입력을 고정한다.
@@ -7119,7 +7122,7 @@ function t50SaveTarget() {
   if (boxKeys.length) t50FillNewBoxShip();   // [2판 G4] 새 박스만 사서함 값 · 기존 박스 값 그대로(박스 단계에서 하던 것을 저장 시작 때로)
   const boxes = {}; boxKeys.forEach(k => { boxes[k] = Object.assign({}, state.boxes[k] || {}); });
   const boxRecords = boxKeys.map(bn => ({ fields: t50BoxRecordFields(bn, boxes[bn], name) }));
-  return { id: s.id, name, products: state.products || [], boxKeys, boxes, boxRecords };
+  return { id: s.id, name, products: state.products || [], boxKeys, boxes, boxRecords, shipM0: s.fields['배송방식'] || '', shipSeq0: (_t50ShipSet[s.id] || {}).n || 0 };   // [7판 M1 · M2] 시작 때 배송방식 · 직접 변경 차례
 }
 function t50OnShip(id) { return !!(id && state.shipment && state.shipment.id === id); }
 function t50OffShipLog(tg, what) { try { log(`ℹ ${what} — 저장 대상 ${tg.name || tg.id} · 지금 화면은 다른 사서함이라 화면 · 배너 · 안내에 반영하지 않음`, 'dim'); } catch (_) {} }
@@ -7159,7 +7162,7 @@ async function _t50AutoSaveBoxRun(productIds) {
     for (const it of _pv) {
       if (!it) continue;
       await api('PATCH', `/${TABLES.Products}/${it.pid}`, { fields: { '박스번호': it.box }, typecast: true });
-      if (_on() && state._prodBaseline && state._prodBaseline[it.pid] != null) state._prodBaseline[it.pid] = _prodFingerprint(it.p.fields);   // [v3.2.114] 우리 박스저장 반영 → stale 가드 오작동 방지
+      if (_on() && state._prodBaseline && state._prodBaseline[it.pid] != null) state._prodBaseline[it.pid] = _prodFingerprint(Object.assign({}, it.p.fields, { '박스번호': it.box }));   // [v3.2.114] 우리 박스저장 반영 → stale 가드 오작동 방지 · [7판 M1] 기준선 = 실제로 쓴 박스번호(저장 중 늦은 입력은 아직 안 씀)
       await sleep(120);
     }
     await saveBoxesTableAuto(_pre, _tg);       // 박스 자동생성 유지 · [3판 H3 · 4판 J3] 쓰기 직전 다시 읽기 실패 = 첫 조회 결과로 · [6판 L1] 시작 때 대상 · 박스
@@ -12233,6 +12236,7 @@ function _t50SaveAllPlan() {
         if (_imgUrl) createFields['상품이미지'] = [{ url: _imgUrl }];
         return createFields;
   }) })));
+  const _costRows = [];   // [7판 M1] 이 저장이 만드는 작업비 새 줄(화면 행) — 늦은 입력으로 다시 불러오지 않을 때 그 줄에 만든 레코드 ID 를 줌
   P.costNew = t50Cap(() => {
     const recordsToCreate = [];
     document.querySelectorAll('#costBody tr').forEach(tr => {
@@ -12270,9 +12274,11 @@ function _t50SaveAllPlan() {
       // (구버전 호환) productId가 우연히 실제 Product 레코드 ID 형식이면 링크에도 넣어둠. 일반 주문키엔 적용 X.
       if (productId && /^rec[A-Za-z0-9]{14}$/.test(productId)) fields['Product'] = [productId];
       recordsToCreate.push({ fields });
+      _costRows.push(tr);
     });
     return recordsToCreate;
   });
+  P.costNewRows = _costRows;
   P.costUpd = t50Cap(() => {
     const updates = [];
     document.querySelectorAll('#costBody tr').forEach(tr => {
@@ -12311,6 +12317,7 @@ function _t50SaveAllPlan() {
     return updates;
   });
   P.costDel = t50Cap(() => [...state.deletedCostIds]);
+  P.prodFields = t50Cap(() => { const o = {}; state.products.forEach(p => { o[p.id] = Object.assign({}, p.fields); }); return o; });   // [7판 M1] 기준선(다시 불러오지 않을 때) 계산용 시작 때 제품 값
   P.over = t50Cap(_t50OverheadRecords);
   return P;
 }
@@ -12383,6 +12390,44 @@ function _t50OverheadRecords() {
       });
     }
     return overheadRecords;
+}
+// [7판 M1] 늦은 입력 구별 — 이 저장이 실제로 쓴 내용(시작 때 만든 쓰기 내용 · 보낸 박스 · 부대비용) vs 지금 화면이 쓸 내용.
+//   저장이 스스로 바꾸는 것(인보이스순번 무효화 · 주문 날짜 동기화 · 새로 만든 제품 · 박스 레코드 ID · 배송값 · 작업비 항목ID 시각)은 뺀다.
+function t50LateEdits(P0, wrote, tg) {
+  const P1 = _t50SaveAllPlan();
+  const val = r => (r && r.e) ? 'E:' + String((r.e && r.e.message) || r.e) : (r ? r.v : null);
+  const sig = (P, boxRecs, over) => {
+    const g = val(P.g); let gf = g;
+    if (g && typeof g === 'object') { gf = Object.assign({}, g.gFields); delete gf['인보이스순번']; }
+    const prod = Array.isArray(val(P.prod)) ? val(P.prod).filter(u => !wrote.created.has(u.id)) : val(P.prod);
+    const bx = (boxRecs || []).map(r => { const f = Object.assign({}, r.fields); delete f['배송방식']; return f; });
+    return JSON.stringify([val(P.ship), gf, prod, val(P.costNew), val(P.costUpd), val(P.costDel), bx, over]).replace(/_\d{13}_[a-z0-9]{3}/g, '');
+  };
+  const keys = Object.keys(state.boxes || {}).sort(t50BoxKeyCmp);
+  const nowBoxes = keys.map(bn => ({ fields: t50BoxRecordFields(bn, state.boxes[bn] || {}, tg.name) }));
+  return sig(P0, wrote.boxes, wrote.over) !== sig(P1, nowBoxes, val(t50Cap(_t50OverheadRecords)));
+}
+// [7판 M1] 늦은 입력을 남길 때(다시 불러오기 안 함) — 이 저장이 쓴 것만 화면 기록에 반영해 다음 저장이 중복 생성 · 이미 지운 레코드 재삭제 · 거짓 「최신 아님」 차단을 하지 않게. 그리고 안내.
+function t50KeepLateEdits(P0, wrote) {
+  (P0.costNewRows || []).forEach((tr, k) => {   // 이 저장이 만든 작업비 레코드 = 그 줄을 기존 줄로(다음 저장은 지금 값으로 수정) · 그 사이 지운 새 줄 = 만든 레코드를 다음 저장이 지움
+    const id = wrote.costNewIds[k]; if (!id) return;
+    if (tr.isConnected) { tr.dataset.isNew = '0'; tr.dataset.recordId = id; state.modifiedCostIds.add(id); const q = state.newCostRows.findIndex(c => !c.id); if (q >= 0) state.newCostRows.splice(q, 1); }
+    else state.deletedCostIds.add(id);
+  });
+  (Array.isArray(P0.costDel.v) ? P0.costDel.v : []).forEach(id => state.deletedCostIds.delete(id));   // 이 저장이 지운 작업비
+  const pf = P0.prodFields.v || {};   // 이 저장이 쓴 제품 = 메모리 값 · 기준선을 쓴 뒤 값으로(다시 불러오지 않으므로) — 저장 시작 뒤 바뀐 칸(늦은 입력)은 화면 값 그대로
+  const byId = {}; (state.products || []).forEach(p => { byId[p.id] = p; });
+  (Array.isArray(P0.prod.v) ? P0.prod.v : []).forEach(u => {
+    const p = byId[u.id], st = pf[u.id] || {};
+    if (p) Object.keys(u.fields).forEach(k => { if (String(p.fields[k] == null ? '' : p.fields[k]) === String(st[k] == null ? '' : st[k])) p.fields[k] = u.fields[k]; });
+    if (state._prodBaseline && state._prodBaseline[u.id] != null) state._prodBaseline[u.id] = _prodFingerprint(Object.assign({}, st, u.fields));
+  });
+  if (typeof updateModifiedCounter === 'function') updateModifiedCounter();
+  const msg = '저장됨 — 단, 저장하는 동안 입력한 값은 아직 저장되지 않았습니다(화면에 그대로 둠 · 다시 불러오지 않음). [저장]을 한 번 더 누르세요.';
+  try { log('⚠ ' + msg, 'err'); } catch (_) {}
+  const sb = document.getElementById('savedBanner');
+  if (sb) { sb.dataset.t50Late = '1'; sb.textContent = '✅ 저장 완료 — ⚠ 저장 중에 입력한 값은 아직 저장 안 됨([저장]을 한 번 더)'; sb.style.display = 'block'; }
+  if (typeof toastWarn === 'function') toastWarn(msg, { title: '⚠ 미저장 입력 있음', duration: 12000 });
 }
 async function _t50SaveAllRun(skipReload) {
   if (state.shipment && t50MixedBlock('저장')) return false;   // [v3.2.259 T-0050] 한 주문 안 박스 · 파레트 · 마대 섞임 = 경고 · 저장 0
@@ -12512,6 +12557,7 @@ async function _t50SaveAllRun(skipReload) {
     }
 
     // [v3.2.143] ★수동분할 신규 제품 create (POST) — 상품ID(_s{n})·Order·속성. 행 입력값 우선.
+    const _wrote = { created: new Set(), costNewIds: [], boxes: [], over: [] };   // [7판 M1] 이 저장이 실제로 쓴 것(늦은 입력 구별용)
     const productCreates = t50Val(_pl.creates);   // [6판 L1] 시작 때 만든 내용
     if (productCreates.length) {
       _saveStep = '수동분할 제품 생성';
@@ -12522,7 +12568,7 @@ async function _t50SaveAllRun(skipReload) {
         const newId = res && res.records && res.records[0] && res.records[0].id;
         if (newId) {
           if (_on()) state.modifiedProducts.delete(p.id);   // [6판 L1] state 반영 = 화면 = 대상일 때만
-          p.id = newId; delete p._isNew;
+          p.id = newId; delete p._isNew; _wrote.created.add(newId);
           Object.assign(p.fields, createFields);
           if (_on() && state._prodBaseline) state._prodBaseline[newId] = _prodFingerprint(p.fields);
         }
@@ -12543,7 +12589,8 @@ async function _t50SaveAllRun(skipReload) {
       _log(`CostItems 신규 ${recordsToCreate.length}건 추가...`, 'dim');
       for (let i = 0; i < recordsToCreate.length; i += 10) {
         const batch = recordsToCreate.slice(i, i + 10);
-        await api('POST', `/${TABLES.CostItems}`, { records: batch, typecast: true });
+        const _cr = await api('POST', `/${TABLES.CostItems}`, { records: batch, typecast: true });
+        batch.forEach((_, k) => _wrote.costNewIds.push(((_cr && _cr.records) || [])[k] ? _cr.records[k].id : ''));   // [7판 M1]
         await sleep(220);
       }
       _log(`✓ CostItems ${recordsToCreate.length}건 추가됨`, 'ok');
@@ -12578,12 +12625,15 @@ async function _t50SaveAllRun(skipReload) {
     const boxNums = _tg.boxKeys;   // [6판 L1] 시작 때 고정한 박스(새 박스 배송값 채우기 · 저장 필드도 시작 때 = t50SaveTarget)
     if (boxNums.length) {
       _log(`Boxes 저장 ${boxNums.length}건...`, 'dim');
-      const _bx = await upsertBoxesByShipment(t50BoxRecordsNow(_tg), _t50Pre);   // [3판 H3 · 4판 J3] 첫 조회 결과(다시 읽기 실패 때) · [B v3.2.64] (Shipment,순번) 안정키 — 이름 변경 중복/고아 방지·자가정리
+      _wrote.boxes = t50BoxRecordsNow(_tg);   // [7판 M1]
+      const _bx = await upsertBoxesByShipment(_wrote.boxes, _t50Pre);   // [3판 H3 · 4판 J3] 첫 조회 결과(다시 읽기 실패 때) · [B v3.2.64] (Shipment,순번) 안정키 — 이름 변경 중복/고아 방지·자가정리
       _log(`✓ Boxes 저장됨 (갱신 ${_bx.patched}·생성 ${_bx.created}·정리 ${_bx.deleted})`, 'ok');
     }
 
     // 6. 부대비용 CostItems 추가 (v3.0.6: 자동 고정값, "OVERHEAD" prefix로 식별)
-    const overheadRecords = t50Val(_on() ? t50Cap(_t50OverheadRecords) : _pl.over);   // [6판 L1] 화면 = 대상 = 5판처럼 이 단계의 화면 값 · 다르면 시작 때 만든 내용
+    // [7판 M1] 부대비용 = 시작 때 만든 내용(한 저장의 쓰기 = 같은 시점 입력). 예외: 화면 = 대상이고 저장 중 「4. 배송방식」이 바뀌었으면 그 단계의 화면 값(6판 sm1 · §17-1 예외 그대로).
+    const overheadRecords = t50Val((_on() && ((state.shipment.fields['배송방식'] || '') !== _tg.shipM0)) ? t50Cap(_t50OverheadRecords) : _pl.over);
+    _wrote.over = overheadRecords;
 
     if (overheadRecords.length) {
       _log(`부대비용 / CO ${overheadRecords.length}건 저장...`, 'dim');
@@ -12607,6 +12657,9 @@ async function _t50SaveAllRun(skipReload) {
     _log('━━━━━━━━━━━━━━━━━━━━━━━━━━', 'dim');
     _log('✅ 모든 저장 완료!', 'ok');
     if (!_on()) { t50OffShipLog(_tg, '저장 끝(고객 정보 · 다시 불러오기 안 함)'); return true; }
+    // [7판 M1] 저장이 시작한 뒤 들어온 입력(지금 화면이 쓸 내용 ≠ 이 저장이 쓴 내용)이 있으면 다시 불러오기 · 기준선 초기화로 지우지 않는다 — 화면에 남기고 안내 · 뒤따르는 저장이 씀.
+    if (_tg.id && t50LateEdits(_pl, _wrote, _tg)) { t50KeepLateEdits(_pl, _wrote); return true; }
+    { const _sb = document.getElementById('savedBanner'); if (_sb.dataset.t50Late) { _sb.textContent = t('msg.saved'); delete _sb.dataset.t50Late; } }
     document.getElementById('savedBanner').style.display = 'block';
 
     // 다시 로드 (Bug1: skipReload=true면 생략 — 고객 전송 경로 속도 개선)
@@ -18045,7 +18098,8 @@ async function pushExcelToAirtable(rawRows) {
 let _forwarderSaveTimer = null;
 // v3.2.38: 배송방식 3택1 (택배·화물·밀크런) — §10 라디오 onChange 핸들러.
 //   전환 시: 잔여 슬롯(이전 방식의 overheadAmounts) 즉시 0, §11 재계산, §6·§9 동기화.
-let _shipMethodSaveTimer = null;
+const _shipMethodSaveTimers = {};   // [7판 M2] 사서함 ID → 1초 지연 저장 타이머(사서함마다 따로 — 다른 사서함의 변경이 이 사서함 저장을 지우지 않음)
+const _t50ShipSet = {}; let _t50ShipSeq = 0;   // [7판 M2] 사서함 ID → 직접 변경으로 모든 박스에 준 배송값 { v, n } — 진행 중 저장의 박스 단계가 화면이 바뀐 뒤에도 이 값을 따름(t50BoxRecordsNow)
 function onShipMethodChange() {
   if (!state.shipment) return;
   const sel = document.querySelector('input[name="shipMethodSelect"]:checked');
@@ -18055,7 +18109,7 @@ function onShipMethodChange() {
   // [v3.2.259 T-0050] 모든 박스 배송방식 = 이 값. 박스마다 다른 값이 저장된 사서함은 직원 확인 뒤에만(취소 = 박스 그대로).
   let _t50Sync = !state._t50ShipMixed;
   if (state._t50ShipMixed && Object.keys(state.boxes || {}).length) _t50Sync = confirm(`이 사서함은 박스마다 다른 배송방식이 저장돼 있습니다.\n모든 박스를 「${val}」(박스 값 ${normalizeShipType(val)})로 바꿀까요?\n[취소] = 박스 값은 그대로 두고 사서함 배송방식만 바꿉니다.`);
-  if (_t50Sync) { state._t50ShipMixed = false; t50ApplyShipToBoxes(); }
+  if (_t50Sync) { state._t50ShipMixed = false; t50ApplyShipToBoxes(); _t50ShipSet[state.shipment.id] = { v: normalizeShipType(val), n: ++_t50ShipSeq }; }
   t50RenderShipNote();
   // 전환 동기화 — 다른 방식 슬롯 즉시 초기화
   if (!state.overheadAmounts) state.overheadAmounts = {};
@@ -18084,24 +18138,30 @@ function onShipMethodChange() {
   if (typeof refreshAll === 'function') refreshAll();
 
   // Airtable 저장 (1초 디바운스)
+  // [7판 M2] 대상 = 바꾼 순간의 사서함 ID 와 그 사서함 박스 레코드 ID(고정) — 1초 안에 다른 사서함을 불러와도 그 사서함에는 쓰지 않는다. 표시 반영은 화면 = 대상일 때만.
+  const _sid = state.shipment.id;
+  const _ids = (_t50Sync && !state._t50ShipMixed) ? [...new Set(Object.values(state.boxes || {}).map(b => b && b.recordId).filter(Boolean))] : null;
   const statusEl = document.getElementById('shipMethodSaveStatus');
   if (statusEl) statusEl.textContent = '⏳ 저장 대기...';
-  clearTimeout(_shipMethodSaveTimer);
-  _shipMethodSaveTimer = setTimeout(async () => {
+  clearTimeout(_shipMethodSaveTimers[_sid]);
+  _shipMethodSaveTimers[_sid] = setTimeout(async () => {
+    delete _shipMethodSaveTimers[_sid];
+    const _on = () => t50OnShip(_sid);
     try {
-      await api('PATCH', `/${TABLES.Shipments}/${state.shipment.id}`, {
+      await api('PATCH', `/${TABLES.Shipments}/${_sid}`, {
         fields: { '배송방식': val }, typecast: true,
       });
       // [T-0050] 저장된 박스(레코드 있는 것)도 같은 값으로 — 10개씩. 새 박스는 다음 박스 저장 때 같은 값으로 들어감.
       let _nb = 0;
-      if (_t50Sync && !state._t50ShipMixed) {
+      if (_ids) {
         const _v = normalizeShipType(val);
-        const _ids = [...new Set(Object.values(state.boxes || {}).map(b => b && b.recordId).filter(Boolean))];
         for (let i = 0; i < _ids.length; i += 10) { await api('PATCH', `/${TABLES.Boxes}`, { records: _ids.slice(i, i + 10).map(id => ({ id, fields: { '배송방식': _v } })), typecast: true }); _nb += Math.min(10, _ids.length - i); }
       }
-      if (statusEl) { statusEl.textContent = '✓ 저장됨 — ' + val + (_nb ? ` (박스 ${_nb}개 같은 값)` : ''); setTimeout(() => { statusEl.textContent = ''; }, 1500); }
+      if (statusEl && _on()) { statusEl.textContent = '✓ 저장됨 — ' + val + (_nb ? ` (박스 ${_nb}개 같은 값)` : ''); setTimeout(() => { statusEl.textContent = ''; }, 1500); }
+      else if (!_on()) { try { log(`ℹ 배송방식 저장 끝(${val}) — 대상 사서함 ${_sid} · 지금 화면은 다른 사서함이라 표시하지 않음`, 'dim'); } catch (_) {} }
     } catch (e) {
-      if (statusEl) statusEl.textContent = '✗ 저장 실패: ' + (e.message || '').substring(0, 60);
+      if (statusEl && _on()) statusEl.textContent = '✗ 저장 실패: ' + (e.message || '').substring(0, 60);
+      else if (!_on()) { try { log(`⛔ 배송방식 저장 실패(${val}) — 대상 사서함 ${_sid} · ` + String(e.message || '').slice(0, 120), 'err'); } catch (_) {} }
     }
   }, 1000);
 }
