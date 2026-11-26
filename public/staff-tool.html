@@ -6513,21 +6513,22 @@ function t50IsKindFieldMissing(e) {
 //   why '' = 진행 · 그 밖 = 저장 안 함 사유. 조회 오류(503 · 429 · 권한 · 네트워크) = 중단 · 포장종류 필드 없음 확정 + 파레트/마대 = 중단(Products 포함 쓰기 0)
 //   · 필드 없음 확정 + 박스만 = 포장종류 빼고 다시 읽음(다시 읽기도 실패 = 중단). 결과(existing)가 없으면 박스 단계에 들어가지 않는다(4판 J2 · 빈 표도 조회).
 //   [4판 J3] 박스 단계는 쓰기 직전 한 번 더 읽고(성공 = 최신 결과 · 실패 = 이 결과로 진행) — 이 조회가 실패하면 저장 전체 쓰기 0.
-function t50BoxExistingUrl() {
-  const shipName = (state.shipment && state.shipment.fields['사서함']) || '';
+function t50BoxExistingUrl(name) {   // [6판 L1] name = 저장 대상 사서함 이름(없으면 지금 화면)
+  const shipName = (name !== undefined ? name : (state.shipment && state.shipment.fields['사서함'])) || '';
   return `/${TABLES.Boxes}?filterByFormula=${encodeURIComponent(`SEARCH('${shipName}',ARRAYJOIN({Shipment}))`)}&fields[]=박스순번&fields[]=박스번호&fields[]=무게KG&fields[]=부피CBM&fields[]=CostItems`;
 }
-async function t50BoxSavePreflight() {
-  if (!state.shipment) return { why: '' };
-  const shipId = state.shipment.id;   // [5판 K1 ②] 조회한 사서함 = 조회 시작 때 사서함(조회 중 사서함 전환 → 박스 단계가 다른 사서함으로 알아보고 쓰기 0)
-  const keys = Object.keys(state.boxes || {});   // [4판 J2] 박스 표가 비어 있어도 조회한다(저장 대기 중 번호가 들어와도 박스 단계가 이 결과를 씀)
-  const url = t50BoxExistingUrl();
+async function t50BoxSavePreflight(tg) {   // [6판 L1] tg = 저장 시작 때 고정한 대상(t50SaveTarget · 없으면 지금 화면)
+  if (!(tg ? tg.id : state.shipment)) return { why: '' };
+  const shipId = tg ? tg.id : state.shipment.id;   // [5판 K1 ②] 조회한 사서함 = 조회 시작 때 사서함 · [6판 L1] = 저장 대상
+  const shipName = tg ? tg.name : state.shipment.fields['사서함'];
+  const keys = tg ? tg.boxKeys : Object.keys(state.boxes || {});   // [4판 J2] 박스 표가 비어 있어도 조회한다(저장 대기 중 번호가 들어와도 박스 단계가 이 결과를 씀)
+  const url = t50BoxExistingUrl(shipName);
   const fail = e => ({ why: 'Boxes 조회 실패 — ' + String((e && e.message) || e).slice(0, 160) + ' (잠시 후 다시 저장)' });
-  try { return { why: '', existing: await apiPaged(url + '&fields[]=' + encodeURIComponent('포장종류')), kindRead: true, shipId }; }
+  try { return { why: '', existing: await apiPaged(url + '&fields[]=' + encodeURIComponent('포장종류')), kindRead: true, shipId, shipName }; }
   catch (e) {
     if (!t50IsKindFieldMissing(e)) return fail(e);
     if (keys.some(k => t50KindOf(k))) return { why: 'Airtable Boxes 에 「포장종류」 필드가 없어 파레트 · 마대를 저장할 수 없습니다(관리자에게 필드 생성 요청)' };
-    try { return { why: '', existing: await apiPaged(url), kindRead: false, shipId }; }
+    try { return { why: '', existing: await apiPaged(url), kindRead: false, shipId, shipName }; }
     catch (e2) { return fail(e2); }
   }
 }
@@ -7035,13 +7036,16 @@ function setBoxStatus(productId, status, msg) {
 //        없으면 CREATE → 현재 순번에 없는 기존 레코드 + 같은 순번 중복분 삭제(보존 1개: 현이름키 > 데이터있음 > 첫번째).
 //   boxRecords: [{ fields: { 박스번호, Shipment:[id], 박스순번, 무게KG, 부피CBM, 가로cm, 세로cm, 높이cm, 배송방식 } }]
 async function upsertBoxesByShipment(boxRecords, pre) {
-  if (!state.shipment || !boxRecords || !boxRecords.length) return { patched: 0, created: 0, deleted: 0 };
-  const shipName = state.shipment.fields['사서함'] || '';
-  // 1. 현 Shipment 링크 박스 전수 조회
-  const _exUrl = t50BoxExistingUrl();
+  if (!(state.shipment || (pre && pre.shipId)) || !boxRecords || !boxRecords.length) return { patched: 0, created: 0, deleted: 0 };
   // [T-0050] 포장종류 함께 조회(파레트 1 ≠ 박스 1). 필드가 아직 없으면(스키마 추가 전) 기존 조회 그대로 = 전부 박스.
   // [3판 H3 · 4판 J2] 저장 · 자동 저장은 첫 쓰기 전에 끝낸 조회 결과(pre = t50BoxSavePreflight)가 있어야 박스 단계에 들어온다 — 없으면 박스 쓰기 0(자체 조회 경로 없음).
-  if (!(pre && Array.isArray(pre.existing) && pre.shipId === state.shipment.id)) throw new Error('Boxes 첫 조회 결과 없음 — 박스 저장 중단(박스 쓰기 0 · 다시 저장)');
+  if (!(pre && Array.isArray(pre.existing) && pre.shipId)) throw new Error('Boxes 첫 조회 결과 없음 — 박스 저장 중단(박스 쓰기 0 · 다시 저장)');
+  // [6판 L1] 대상 = 첫 조회한 사서함(pre.shipId · pre.shipName = 저장 시작 때 고정). 화면이 다른 사서함으로 바뀌어도 이 사서함의 박스 정리를 끝까지 한다.
+  //   화면 목록(t50Live) 반영은 지금 화면 사서함이 대상일 때만(_onT).
+  const _onT = () => t50OnShip(pre.shipId);
+  const shipName = (pre.shipName !== undefined ? pre.shipName : (_onT() && state.shipment.fields['사서함'])) || '';
+  // 1. 현 Shipment 링크 박스 전수 조회
+  const _exUrl = t50BoxExistingUrl(shipName);
   const _kindRead = pre.kindRead !== false;
   // [4판 J2] 포장종류 필드 없음(확정) + 저장 대기 중 파레트/마대가 들어옴 = 박스 쓰기 0(필드 없음 규칙 그대로)
   if (!_kindRead && boxRecords.some(r => (r.fields || {})['포장종류'])) throw new Error('Airtable Boxes 에 「포장종류」 필드가 없어 파레트 · 마대를 저장할 수 없습니다(박스 쓰기 0 · 관리자에게 필드 생성 요청)');
@@ -7058,8 +7062,7 @@ async function upsertBoxesByShipment(boxRecords, pre) {
   // 2. 순번별 기존 그룹 (중복 대비 배열) — [T-0050] 키 = 포장 접두어 + 순번(박스 = 순번 그대로)
   const _keyOf = fl => { const s = parseInt((fl || {})['박스순번']); return isNaN(s) ? null : t50KindOfField((fl || {})['포장종류']) + s; };
   // [4판 J1] 살아 있는 목록을 다시 읽기 결과(성공일 때만)에 맞춤 — 그 결과에 없는 키 = 이미 지워진 레코드
-  const _lv = t50Live();
-  if (_reread === 'ok') { const _ek = new Set(_exAll.map(r => _keyOf(r.fields))); Object.keys(_lv).forEach(k => { if (!_ek.has(k)) delete _lv[k]; }); }
+  if (_reread === 'ok' && _onT()) { const _lv = t50Live(); const _ek = new Set(_exAll.map(r => _keyOf(r.fields))); Object.keys(_lv).forEach(k => { if (!_ek.has(k)) delete _lv[k]; }); }   // [6판 L1] 화면 = 대상일 때만
   const bySeq = {};
   existing.forEach(r => { const s = _keyOf(r.fields); if (s !== null) (bySeq[s] = bySeq[s] || []).push(r); });
   // 보존 우선순위: 현이름 키 일치 > 데이터(무게>0 or CostItems) 있음 > 첫번째
@@ -7087,22 +7090,39 @@ async function upsertBoxesByShipment(boxRecords, pre) {
   const patchIds = new Set(toPatch.map(p => p.id));
   const delIds = [...new Set(toDelete)].filter(id => !patchIds.has(id));
   const chunk = (a, n) => { const o = []; for (let i = 0; i < a.length; i += n) o.push(a.slice(i, i + n)); return o; };
-  const _live1 = (x, id) => { const k = _keyOf(x.fields); if (k !== null) _lv[k] = { id: id || '', ship: (x.fields || {})['배송방식'] || '' }; };   // [4판 J1]
+  const _live1 = (x, id) => { if (!_onT()) return; const k = _keyOf(x.fields); if (k !== null) t50Live()[k] = { id: id || '', ship: (x.fields || {})['배송방식'] || '' }; };   // [4판 J1] · [6판 L1] 화면 = 대상일 때만
   for (const b of chunk(toPatch, 10)) { await api('PATCH', `/${TABLES.Boxes}`, { records: b, typecast: true }); b.forEach(x => _live1(x, x.id)); await sleep(220); }
   for (const b of chunk(toCreate, 10)) { const _r = await api('POST', `/${TABLES.Boxes}`, { records: b, typecast: true }); const _rr = (_r && _r.records) || []; b.forEach((x, i) => _live1(x, _rr[i] && _rr[i].id)); await sleep(220); }
-  for (const b of chunk(delIds, 10)) { await api('DELETE', `/${TABLES.Boxes}?` + b.map(id => `records[]=${encodeURIComponent(id)}`).join('&')); t50LiveGone(b); await sleep(220); }
+  for (const b of chunk(delIds, 10)) { await api('DELETE', `/${TABLES.Boxes}?` + b.map(id => `records[]=${encodeURIComponent(id)}`).join('&')); if (_onT()) t50LiveGone(b); await sleep(220); }
   return { patched: toPatch.length, created: toCreate.length, deleted: delIds.length, held: _held.length, reread: _reread };
 }
 
-async function saveBoxesTableAuto(pre) {   // [3판 H3] pre = 첫 쓰기 전 Boxes 조회 결과
-  if (!state.shipment) return;
-  const shipmentName = state.shipment.fields['사서함'];
-  const boxNums = Object.keys(state.boxes || {}).sort(t50BoxKeyCmp);
-  if (!boxNums.length) return;
-  t50FillNewBoxShip();   // [2판 G4] 새 박스만 사서함 값 · 기존 박스 값 그대로
-  const boxRecords = boxNums.map(bn => ({ fields: t50BoxRecordFields(bn, state.boxes[bn] || {}, shipmentName) }));
-  await upsertBoxesByShipment(boxRecords, pre);   // [B v3.2.64] (Shipment,순번) 안정키 — 이름 변경 중복/고아 방지
+async function saveBoxesTableAuto(pre, tg) {   // [3판 H3] pre = 첫 쓰기 전 Boxes 조회 결과 · [6판 L1] tg = 저장 시작 때 고정한 대상 · 박스(없으면 지금 화면)
+  if (!tg) tg = t50SaveTarget();
+  if (!tg.id || !tg.boxRecords.length) return;
+  await upsertBoxesByShipment(t50BoxRecordsNow(tg), pre);   // [B v3.2.64] (Shipment,순번) 안정키 — 이름 변경 중복/고아 방지
 }
+// [6판 L1] 박스 쓰기 직전 — 배송방식만은 화면이 대상일 때 지금 화면 값(「4. 배송방식 선택」 직접 변경 = 그 자체로 바로 저장되는 최신 값 · 시작 때 값으로 되덮지 않음).
+//   키 · 무게 · CBM · 치수 = 시작 때 고정 그대로. 화면이 다른 사서함이면 시작 때 값 그대로.
+function t50BoxRecordsNow(tg) {
+  if (!t50OnShip(tg.id)) return tg.boxRecords;
+  return tg.boxRecords.map((r, i) => { const b = (state.boxes || {})[tg.boxKeys[i]]; return (b && b.shipType && b.shipType !== r.fields['배송방식']) ? { fields: Object.assign({}, r.fields, { '배송방식': b.shipType }) } : r; });
+}
+// [6판 L1] 저장 대상 · 입력 고정 — 저장이 실행을 시작할 때(첫 await 전) 사서함(레코드 ID · 이름) · 제품 · 박스 입력을 고정한다.
+//   첫 조회 · Products · Boxes 정리까지 이 대상 · 이 입력으로 끝까지 쓴다(화면이 다른 사서함으로 바뀌어도 이미 Products 를 쓴 원 사서함의 박스 단계를 버리지 않음).
+//   화면 · state · 살아 있는 박스 목록(t50Live) · 배너 · 안내 반영은 지금 화면 사서함이 이 대상일 때만(t50OnShip) — 다르면 로그 1줄(t50OffShipLog).
+function t50SaveTarget() {
+  const s = state.shipment;
+  if (!s) return { id: '', name: '', products: state.products || [], boxKeys: [], boxes: {}, boxRecords: [] };
+  const name = s.fields['사서함'];
+  const boxKeys = Object.keys(state.boxes || {}).sort(t50BoxKeyCmp);
+  if (boxKeys.length) t50FillNewBoxShip();   // [2판 G4] 새 박스만 사서함 값 · 기존 박스 값 그대로(박스 단계에서 하던 것을 저장 시작 때로)
+  const boxes = {}; boxKeys.forEach(k => { boxes[k] = Object.assign({}, state.boxes[k] || {}); });
+  const boxRecords = boxKeys.map(bn => ({ fields: t50BoxRecordFields(bn, boxes[bn], name) }));
+  return { id: s.id, name, products: state.products || [], boxKeys, boxes, boxRecords };
+}
+function t50OnShip(id) { return !!(id && state.shipment && state.shipment.id === id); }
+function t50OffShipLog(tg, what) { try { log(`ℹ ${what} — 저장 대상 ${tg.name || tg.id} · 지금 화면은 다른 사서함이라 화면 · 배너 · 안내에 반영하지 않음`, 'dim'); } catch (_) {} }
 // [5판 K1] 같은 탭에서 박스를 쓰는 저장(박스 자동 저장 · 전체 저장)은 한 번에 하나만 — 뒤에 온 저장은 앞 저장이 끝난 뒤(성공 · 실패 · 예외 모두)
 //   첫 조회부터 시작한다(그때의 화면 값). 앞이 예외로 끝나도 줄은 이어진다(교착 0). 기다리는 동안 사서함이 바뀌면 그 저장은 쓰기 0 으로 끝낸다.
 let _t50SaveChain = Promise.resolve();
@@ -7125,21 +7145,29 @@ function autoSaveBox(productIds) { return t50SaveSerial('박스 자동 저장', 
 async function _t50AutoSaveBoxRun(productIds) {
   if (!Array.isArray(productIds) || !productIds.length) return;
   if (t50MixedBlock('박스 자동 저장')) { productIds.forEach(pid => setBoxStatus(pid, 'error', '박스번호 확인 · 포장 종류 섞임')); return; }   // [T-0050] · [2판 G1]
-  const _pre = await t50BoxSavePreflight();   // [2판 G2 · G3 · 3판 H3] 첫 쓰기 전 Boxes 조회 — 실패 = 쓰기 0 · 성공 = 박스 단계가 그 결과를 씀
-  if (_pre.why) { productIds.forEach(pid => setBoxStatus(pid, 'error', _pre.why)); if (typeof toastError === 'function') toastError(_pre.why, { title: '⛔ 박스 자동 저장 안 함' }); return; }
-  productIds.forEach(pid => setBoxStatus(pid, 'saving'));
+  // [6판 L1] 첫 await 전에 대상(사서함) · 제품 박스번호 · 박스 입력 고정 — 아래 쓰기는 모두 이 값. 화면 반영은 화면 = 대상일 때만(_on).
+  const _tg = t50SaveTarget();
+  const _on = () => !_tg.id || t50OnShip(_tg.id);
+  const _pv = productIds.map(pid => { const p = _tg.products.find(x => x.id === pid); return p ? { pid, p, box: p.fields['박스번호'] || '' } : null; });
+  const _pre = await t50BoxSavePreflight(_tg);   // [2판 G2 · G3 · 3판 H3] 첫 쓰기 전 Boxes 조회 — 실패 = 쓰기 0 · 성공 = 박스 단계가 그 결과를 씀
+  if (_pre.why) {
+    if (!_on()) { t50OffShipLog(_tg, '박스 자동 저장 안 함(쓰기 0) — ' + _pre.why); return; }
+    productIds.forEach(pid => setBoxStatus(pid, 'error', _pre.why)); if (typeof toastError === 'function') toastError(_pre.why, { title: '⛔ 박스 자동 저장 안 함' }); return;
+  }
+  if (_on()) productIds.forEach(pid => setBoxStatus(pid, 'saving'));
   try {
-    for (const pid of productIds) {
-      const p = state.products.find(x => x.id === pid);
-      if (!p) continue;
-      await api('PATCH', `/${TABLES.Products}/${pid}`, { fields: { '박스번호': p.fields['박스번호'] || '' }, typecast: true });
-      if (state._prodBaseline && state._prodBaseline[pid] != null) state._prodBaseline[pid] = _prodFingerprint(p.fields);   // [v3.2.114] 우리 박스저장 반영 → stale 가드 오작동 방지
+    for (const it of _pv) {
+      if (!it) continue;
+      await api('PATCH', `/${TABLES.Products}/${it.pid}`, { fields: { '박스번호': it.box }, typecast: true });
+      if (_on() && state._prodBaseline && state._prodBaseline[it.pid] != null) state._prodBaseline[it.pid] = _prodFingerprint(it.p.fields);   // [v3.2.114] 우리 박스저장 반영 → stale 가드 오작동 방지
       await sleep(120);
     }
-    await saveBoxesTableAuto(_pre);       // 박스 자동생성 유지 · [3판 H3 · 4판 J3] 쓰기 직전 다시 읽기 실패 = 첫 조회 결과로
+    await saveBoxesTableAuto(_pre, _tg);       // 박스 자동생성 유지 · [3판 H3 · 4판 J3] 쓰기 직전 다시 읽기 실패 = 첫 조회 결과로 · [6판 L1] 시작 때 대상 · 박스
+    if (!_on()) { t50OffShipLog(_tg, '박스 자동 저장 끝'); return; }
     productIds.forEach(pid => setBoxStatus(pid, 'saved'));
   } catch (e) {
     console.error('[박스 자동저장 실패]', e);
+    if (!_on()) { t50OffShipLog(_tg, '박스 자동 저장 실패 — ' + (e.message || '')); return; }
     productIds.forEach(pid => setBoxStatus(pid, 'error', e.message));
     toastError('박스번호 자동 저장 실패 — ' + (e.message || ''), { title: '⚠ 박스 저장', subtitle: '잠시 후 다시 입력하거나 [저장] 버튼을 눌러주세요' });
   }
@@ -12037,66 +12065,16 @@ async function fetchOfficialRates(forceOverwrite) {
 
 // ========== 저장 ==========
 function saveAll(skipReload) { return t50SaveSerial('저장', () => _t50SaveAllRun(skipReload), false); }   // [5판 K1] 박스 쓰는 저장 한 줄 세우기
-async function _t50SaveAllRun(skipReload) {
-  if (state.shipment && t50MixedBlock('저장')) return false;   // [v3.2.259 T-0050] 한 주문 안 박스 · 파레트 · 마대 섞임 = 경고 · 저장 0
-  // [v3.2.114] ★stale-overwrite 가드 — 로드 이후 타 세션이 통관/청구 필드(수량·적용FTA·박스번호·단가USD·합계CNY·영문명·재질·HS)를 바꿨으면
-  //   옛 스냅샷으로 덮어쓰지 않도록 저장 차단. 수동 저장(!skipReload)에만 적용(자동저장은 가드 생략).
-  if (!skipReload && state.shipment && state._prodBaseline && Object.keys(state._prodBaseline).some(k => !k.endsWith('_sid'))) {
-    let st = null;
-    try { st = await checkProductsStale(); } catch (e) { st = null; }
-    if (st && st.stale) {
-      const _list = st.changed.slice(0, 8).join(', ') + (st.changed.length > 8 ? ` 외 ${st.changed.length - 8}건` : '');
-      if (typeof toastWarn === 'function') toastWarn('저장 차단 — 최신 아님(다시 불러오기 필요)', { title: '⛔ 변경 충돌' });
-      alert('⛔ 저장 차단 — 이 사서함의 제품이 불러온 뒤 다른 세션/기기에서 변경되었습니다.\n\n변경된 제품: ' + _list + '\n\n옛 데이터로 덮어쓰면 통관 신고값이 오염되므로 저장을 막았습니다.\n상단 [불러오기]로 최신 데이터를 다시 읽은 뒤 저장하세요.');
-      return false;
-    }
-  }
-  // [박스 v3.2.50] 저장 전 박스 무결성 점검 — 무게/CBM 빈 박스 0값 저장·박스번호 미할당 저장으로 인한
-  //   데이터 유실(AP2233 0박스·AP2968/AP1520 34~48 무게0) 방지. 자동저장(skipReload) 경로는 건너뜀.
-  if (!skipReload && state.shipment) {
-    const _bn = Object.keys(state.boxes || {});
-    const _hasProducts = (state.products || []).length > 0;
-    if (_hasProducts && _bn.length === 0) {
-      if (!confirm('⚠ 박스번호가 할당된 제품이 없습니다.\n이대로 저장하면 박스 정보가 전혀 저장되지 않습니다.\n\n제품 표의 "박스번호" 칸을 먼저 입력하세요 (예: 1, 1-3, 1,2,5).\n\n그래도 저장하시겠습니까?')) {
-        toastWarn('저장 취소 — 박스번호를 입력한 뒤 다시 저장하세요.', { title: '박스 미할당' });
-        return false;
-      }
-    } else if (_bn.length) {
-      const _incomplete = _bn.filter(bn => {
-        const b = state.boxes[bn] || {};
-        return !(parseFloat(b.kg) > 0) || !(parseFloat(b.cbm) > 0);
-      }).sort(t50BoxKeyCmp);
-      if (_incomplete.length) {
-        const _list = _incomplete.slice(0, 25).join(', ') + (_incomplete.length > 25 ? ' …' : '');
-        if (!confirm(`⚠ 다음 박스의 무게 또는 CBM(가로·세로·높이)이 비어 있습니다.\n이대로 저장하면 0으로 기록됩니다(데이터 유실):\n\n박스 ${_list}\n(총 ${_incomplete.length}개)\n\n해당 박스의 무게·치수를 입력한 뒤 저장을 권장합니다.\n그래도 저장하시겠습니까?`)) {
-          toastWarn(`저장 취소 — 박스 ${_incomplete.slice(0,8).join(', ')}${_incomplete.length>8?' 외':''}의 무게·치수를 입력하세요.`, { title: '박스 무게/CBM 누락' });
-          return false;
-        }
-      }
-    }
-  }
-  // [2판 G2 · G3] 쓰기 전 Boxes 확인 — 조회 오류 · (파레트/마대인데) 포장종류 필드 없음 = 저장 안 함(Products 포함 쓰기 0)
-  let _t50Pre = null;   // [3판 H3 · 4판 J2/J3] 첫 쓰기 전 Boxes 조회 결과 — 박스 단계(5)는 쓰기 직전 다시 읽고, 실패하면 이 결과로 진행
-  if (state.shipment) {
-    _t50Pre = await t50BoxSavePreflight();
-    if (_t50Pre.why) { document.getElementById('savedBanner').style.display = 'none'; t50SaveBlockedBanner(_t50Pre.why); state.lastSaveError = _t50Pre.why; return false; }
-  }
-  log('━━━━━━━━━━━━━━━━━━━━━━━━━━', 'dim');
-  log('저장 시작...', 'info');
-  document.getElementById('savedBanner').style.display = 'none';
-  // [E v3.2.49] 저장 단계 추적 — 실패 시 어느 단계에서 끊겼는지 빨간 배너에 표시.
-  //   단일 try라 앞 단계가 throw하면 뒤(작업비·박스)가 통째 미실행 → 직원 "입력했는데 저장 안 됨".
-  let _saveStep = '환율·BL(Shipments)';
-  { const eb = document.getElementById('saveErrorBanner'); if (eb) eb.style.display = 'none'; }
-
+// [6판 L1] 전체 저장 쓰기 내용 고정 — 저장이 시작할 때(첫 await 전) 화면 · state 에서 쓰기 내용을 모두 만든다. 만드는 식은 5판 각 단계 그대로(위치만 앞으로).
+//   만들다 오류가 나면 그 단계 쓰기 자리에서 던진다(t50Val) — 앞 단계 쓰기 · 오류 배너 단계명이 5판과 같다. 안내(toast) · 화면 반영은 쓰기 단계에서.
+function t50Cap(fn) { try { return { v: fn() }; } catch (e) { return { e }; } }
+function t50Val(r) { if (r.e) throw r.e; return r.v; }
+function _t50SaveAllPlan() {
+  const P = {};
   const rateCnyUsd = parseFloat(document.getElementById('rateCnyUsd').value) || 0;
   const rateUsdKrw = parseFloat(document.getElementById('rateUsdKrw').value) || 0;
   const rateCnyKrw = parseFloat(document.getElementById('rateCnyKrw').value) || 0;
-
-  try {
-    // 1. Shipment 환율 업데이트
-    if (state.modifiedShipment || true) {  // 항상 저장 (환율이 핵심)
-      log('Shipments 업데이트...', 'dim');
+  P.ship = t50Cap(() => {
       // v2.9.8: BL 번호도 함께 저장
       const blNumber = (document.getElementById('blNumber')?.value || '').trim();
       const blIssueDate = (document.getElementById('blIssueDate')?.value || '').trim();
@@ -12113,14 +12091,9 @@ async function _t50SaveAllRun(skipReload) {
       // v3.0.5: 테이프 색상 저장 (사서함 단위, 패킹리스트 자료).
       //   singleSelect라 빈 문자열은 거부될 수 있어, 미선택이면 null로 보내 값 해제.
       shipFields['테이프색상'] = (state.shipment.fields && state.shipment.fields['테이프색상']) || null;
-
-      await api('PATCH', `/${TABLES.Shipments}/${state.shipment.id}`, {
-        fields: shipFields
-      });
-      log('✓ 환율 저장됨' + (blNumber ? ` · BL: ${blNumber}` : ''), 'ok');
-      // v3.2.49 [Phase 1-G]: 선적항·선명·대조확인 = 신규 필드 → 별도 PATCH(try/catch).
-      //   필드 미생성(scope 403) 시에도 위 핵심 저장이 깨지지 않도록 분리.
-      try {
+      return { blNumber, shipFields };
+  });
+  P.g = t50Cap(() => {
         const sf = state.shipment.fields || {};
         const gFields = {
           '선적항': ((document.getElementById('portOfLoading') || {}).value || sf['선적항'] || '').trim(),
@@ -12133,7 +12106,7 @@ async function _t50SaveAllRun(skipReload) {
         //   리로드·다운로드([A])에서 동일 날짜 사용(세션 한정 → 영구). 출고요청일 폴백값은 저장 안 함(실제 선적일 오염 방지).
         // [B v3.2.62] 선적일이 실제로 바뀌면: ① 미발행 CI 순번 무효화(0) ② 다음 줄에서 Orders.실제출고요청일 동기화.
         //   발행됨(CO/BL/청구서) 건은 차단 X — 경고만(업로드 서류 번호와 어긋날 수 있음, 실무상 드묾).
-        let _ordersSyncTo = '';
+        let _ordersSyncTo = '', publishedWarn = false, seqReset = false;   // [6판 L1] 안내 · 순번 무효화(sf)는 쓰기 단계에서(5판과 같은 자리)
         if (state.shipDateOverride) {
           const newSd = String(state.shipDateOverride).slice(0, 10);
           const oldSd = String(sf['선적일'] || '').slice(0, 10);
@@ -12145,45 +12118,17 @@ async function _t50SaveAllRun(skipReload) {
               const published = (Array.isArray(sf['CO파일']) && sf['CO파일'].length)
                 || (Array.isArray(sf['BL파일']) && sf['BL파일'].length) || !!sf['청구서발행일시'];
               if (published) {
-                toastWarn('발행된 건의 선적일 변경 — 업로드된 서류 번호와 달라질 수 있으니 재확인', { title: '⚠ 발행건 변경' });
+                publishedWarn = true;
               } else {
-                gFields['인보이스순번'] = 0; sf['인보이스순번'] = 0;   // 미발행 → 무효화. 다음 최종 다운로드가 바뀐 그룹에서 max+1 재부여
-                if (typeof toastInfo === 'function') toastInfo('선적일 변경 — 인보이스 순번 무효화. 다음 최종 다운로드 때 새 그룹에서 재부여');
+                gFields['인보이스순번'] = 0; seqReset = true;
               }
             }
           }
         }
-        await api('PATCH', `/${TABLES.Shipments}/${state.shipment.id}`, { fields: gFields, typecast: true });
-        // [B v3.2.62] Orders.실제출고요청일 = Shipments.선적일 동기화(정본 일치). 연결된 전체 주문 중 다른 날짜만 PATCH.
-        if (_ordersSyncTo) {
-          const toFix = (state.orders || []).filter(o => String((o.fields || {})['실제출고요청일'] || '').slice(0, 10) !== _ordersSyncTo);
-          // [v3.2.255 #8] ★루프는 완주 — 한 건이 실패해도 나머지 주문 동기화를 끊지 않고, 실패분만 모아 요약 표시.
-          const _ordFail = [];
-          for (const o of toFix) {
-            try {
-              await api('PATCH', `/${TABLES.Orders}/${o.id}`, { fields: { '실제출고요청일': _ordersSyncTo }, typecast: true });
-              o.fields['실제출고요청일'] = _ordersSyncTo;
-            } catch (oe) { _ordFail.push(((o.fields || {})['주문번호']) || o.id); }
-          }
-          const _okN = toFix.length - _ordFail.length;
-          if (_okN) log(`✓ Orders 실제출고요청일 ${_okN}건 → ${_ordersSyncTo} 동기화(부킹·정산 일치)`, 'ok');
-          if (_ordFail.length) {
-            log(`✗ Orders 실제출고요청일 ${_ordFail.length}건 저장 실패: ${_ordFail.join(', ')} — 부킹·정산 날짜가 어긋납니다`, 'err');
-            if (typeof toastWarn === 'function') toastWarn(`⚠ Orders 실제출고요청일 ${_ordFail.length}건 저장 실패: ${_ordFail.join(', ')}\n부킹요약·정산 날짜가 사서함과 어긋난 상태입니다.`, { title: '⚠ 동기화 실패', duration: 9000 });
-          }
-        }
-      } catch (ge) {
-        // [v3.2.255 #8] console만 → 로그 패널 + 사용자 표시. 선적항·선명·대조확인상태는 IP/BL 삼각대조 정본.
-        log('✗ 선적항/선명/대조확인/Orders동기화 저장 실패 — ' + ge.message + ' (Airtable 5필드 미생성 가능)', 'err');
-        if (typeof toastWarn === 'function') toastWarn('⚠ 선적항·선명·대조확인 저장 실패 — ' + ge.message + '\n서류 대조 정보가 저장되지 않았습니다(수동 확인 필요).', { title: '⚠ 저장 실패', duration: 9000 });
-        console.warn('[Phase1-G] 선적항/선명/대조/Orders동기화 저장 실패:', ge.message);
-      }
-    }
-
-    // 2. Products 업데이트 (적용FTA, 박스번호, 단가USD/합계USD — 직원 권한 필드만)
-    //    읽기 전용 전환(2026-05-23): HS코드/Description/Material/세율은 관세사 페이지가 확정·저장하므로
-    //    인보이스 도구는 더 이상 이 필드들을 PATCH하지 않는다(관세사 확정값 경합 방지).
-    _saveStep = '제품(Products)';
+        const toFix = _ordersSyncTo ? (state.orders || []).filter(o => String((o.fields || {})['실제출고요청일'] || '').slice(0, 10) !== _ordersSyncTo) : [];
+        return { sf, gFields, ordersSyncTo: _ordersSyncTo, publishedWarn, seqReset, toFix };
+  });
+  P.prod = t50Cap(() => {
     const productUpdates = [];
     state.products.forEach(p => {
       if (p._isNew) return;   // [v3.2.143] 수동분할 신규 제품은 아래 create 경로에서 POST
@@ -12254,23 +12199,9 @@ async function _t50SaveAllRun(skipReload) {
 
       productUpdates.push({ id: p.id, fields });
     });
-
-    if (productUpdates.length) {
-      log(`Products 업데이트 ${productUpdates.length}건...`, 'dim');
-      for (let i = 0; i < productUpdates.length; i += 10) {
-        const batch = productUpdates.slice(i, i + 10);
-        await api('PATCH', `/${TABLES.Products}`, { records: batch, typecast: true });
-        await sleep(220);
-      }
-      log(`✓ Products ${productUpdates.length}건 저장됨`, 'ok');
-    }
-
-    // [v3.2.143] ★수동분할 신규 제품 create (POST) — 상품ID(_s{n})·Order·속성. 행 입력값 우선.
-    const productCreates = state.products.filter(p => p._isNew);
-    if (productCreates.length) {
-      _saveStep = '수동분할 제품 생성';
-      log(`수동분할 신규 제품 ${productCreates.length}건 생성...`, 'dim');
-      for (const p of productCreates) {
+    return productUpdates;
+  });
+  P.creates = t50Cap(() => state.products.filter(p => p._isNew).map(p => ({ p, r: t50Cap(() => {
         const f = p.fields || {};
         const tr = document.querySelector(`tr[data-record-id="${p.id}"]`);
         const rd = (sel, fb) => String((tr && tr.querySelector(sel) && tr.querySelector(sel).value) ?? fb ?? '').trim();
@@ -12300,25 +12231,9 @@ async function _t50SaveAllRun(skipReload) {
         // [v3.2.145 G3] 분할 새 품목에 부모 사진 복제(이미지URL 우선=안정, 없으면 첨부 url). 이후 [📷 사진 교체]로 변경 가능.
         const _imgUrl = f['이미지URL'] || ((f['상품이미지'] && f['상품이미지'][0]) ? f['상품이미지'][0].url : '');
         if (_imgUrl) createFields['상품이미지'] = [{ url: _imgUrl }];
-        const res = await api('POST', `/${TABLES.Products}`, { records: [{ fields: createFields }], typecast: true });
-        const newId = res && res.records && res.records[0] && res.records[0].id;
-        if (newId) {
-          state.modifiedProducts.delete(p.id);
-          p.id = newId; delete p._isNew;
-          Object.assign(p.fields, createFields);
-          if (state._prodBaseline) state._prodBaseline[newId] = _prodFingerprint(p.fields);
-        }
-        await sleep(220);
-      }
-      log(`✓ 수동분할 제품 ${productCreates.length}건 생성됨`, 'ok');
-    }
-
-    // 3. HSMapping 학습(영문명+재질→HS코드·세율 누적)은 관세사 페이지(agent.js)가 담당.
-    //    읽기 전용 전환(2026-05-23): 인보이스 도구는 HS/세율을 표시만 하므로 학습 쓰기 제거.
-
-    // 4. CostItems: 새/수정/삭제
-    _saveStep = '작업비(CostItems)';
-    // 4a. 새 행 create
+        return createFields;
+  }) })));
+  P.costNew = t50Cap(() => {
     const recordsToCreate = [];
     document.querySelectorAll('#costBody tr').forEach(tr => {
       if (tr.dataset.isNew !== '1') return;
@@ -12356,18 +12271,9 @@ async function _t50SaveAllRun(skipReload) {
       if (productId && /^rec[A-Za-z0-9]{14}$/.test(productId)) fields['Product'] = [productId];
       recordsToCreate.push({ fields });
     });
-
-    if (recordsToCreate.length) {
-      log(`CostItems 신규 ${recordsToCreate.length}건 추가...`, 'dim');
-      for (let i = 0; i < recordsToCreate.length; i += 10) {
-        const batch = recordsToCreate.slice(i, i + 10);
-        await api('POST', `/${TABLES.CostItems}`, { records: batch, typecast: true });
-        await sleep(220);
-      }
-      log(`✓ CostItems ${recordsToCreate.length}건 추가됨`, 'ok');
-    }
-
-    // 4b. 기존 행 update
+    return recordsToCreate;
+  });
+  P.costUpd = t50Cap(() => {
     const updates = [];
     document.querySelectorAll('#costBody tr').forEach(tr => {
       if (tr.dataset.isNew === '1') return;
@@ -12402,40 +12308,15 @@ async function _t50SaveAllRun(skipReload) {
       updFields['Product'] = (productId && /^rec[A-Za-z0-9]{14}$/.test(productId)) ? [productId] : [];
       updates.push({ id: recId, fields: updFields });
     });
-
-    if (updates.length) {
-      log(`CostItems 수정 ${updates.length}건...`, 'dim');
-      for (let i = 0; i < updates.length; i += 10) {
-        const batch = updates.slice(i, i + 10);
-        await api('PATCH', `/${TABLES.CostItems}`, { records: batch, typecast: true });
-        await sleep(220);
-      }
-      log(`✓ CostItems ${updates.length}건 수정됨`, 'ok');
-    }
-
-    // 4c. 삭제
-    if (state.deletedCostIds.size) {
-      log(`CostItems 삭제 ${state.deletedCostIds.size}건...`, 'dim');
-      for (const id of state.deletedCostIds) {
-        await api('DELETE', `/${TABLES.CostItems}/${id}`);
-        await sleep(220);
-      }
-      log(`✓ CostItems ${state.deletedCostIds.size}건 삭제됨`, 'ok');
-    }
-
-    // 5. Boxes upsert (사용자 입력한 CBM/KG/치수)
-    _saveStep = '박스(Boxes)';
+    return updates;
+  });
+  P.costDel = t50Cap(() => [...state.deletedCostIds]);
+  P.over = t50Cap(_t50OverheadRecords);
+  return P;
+}
+// [6판 L1] 부대비용(자동값 · 화면 state 에서 계산 · 만드는 식 = 5판 6단계 그대로) — 저장 시작 때(대상 고정용) · 화면 = 대상이면 그 단계에서 다시(5판처럼 그때 값 · 배송방식 직접 변경 반영).
+function _t50OverheadRecords() {
     const shipmentName = state.shipment.fields['사서함'];
-    const boxNums = Object.keys(state.boxes).sort(t50BoxKeyCmp);
-    if (boxNums.length) {
-      log(`Boxes 저장 ${boxNums.length}건...`, 'dim');
-      t50FillNewBoxShip();   // [2판 G4] 새 박스만 사서함 값 · 기존 박스 값 그대로
-      const boxRecords = boxNums.map(bn => ({ fields: t50BoxRecordFields(bn, state.boxes[bn], shipmentName) }));
-      const _bx = await upsertBoxesByShipment(boxRecords, _t50Pre);   // [3판 H3 · 4판 J3] 첫 조회 결과(다시 읽기 실패 때) · [B v3.2.64] (Shipment,순번) 안정키 — 이름 변경 중복/고아 방지·자가정리
-      log(`✓ Boxes 저장됨 (갱신 ${_bx.patched}·생성 ${_bx.created}·정리 ${_bx.deleted})`, 'ok');
-    }
-
-    // 6. 부대비용 CostItems 추가 (v3.0.6: 자동 고정값, "OVERHEAD" prefix로 식별)
     const overheadRecords = [];
     const totalCbm = getTotalCbm();
     const boxCount = getBoxCount();
@@ -12501,9 +12382,211 @@ async function _t50SaveAllRun(skipReload) {
         }
       });
     }
+    return overheadRecords;
+}
+async function _t50SaveAllRun(skipReload) {
+  if (state.shipment && t50MixedBlock('저장')) return false;   // [v3.2.259 T-0050] 한 주문 안 박스 · 파레트 · 마대 섞임 = 경고 · 저장 0
+  // [6판 L1] 첫 await 전에 대상(사서함 ID · 이름) · 제품 · 박스 · 화면 입력(환율 · BL · 제품 줄 · 작업비 줄 · 부대비용)을 고정 — 아래 모든 쓰기는 이 값으로 이 사서함에.
+  //   화면 · state · 배너 · 안내 반영은 지금 화면 사서함이 대상일 때만(_on) · 다르면 로그 1줄. 다시 불러오기도 화면 = 대상일 때만.
+  const _tg = t50SaveTarget();
+  const _on = () => !_tg.id || t50OnShip(_tg.id);
+  const _pl = _t50SaveAllPlan();
+  const _log = (m, c) => { if (_on()) log(m, c); };   // [6판 L1] 진행 로그도 화면 = 대상일 때만(다르면 t50OffShipLog 1줄)
+  // [v3.2.114] ★stale-overwrite 가드 — 로드 이후 타 세션이 통관/청구 필드(수량·적용FTA·박스번호·단가USD·합계CNY·영문명·재질·HS)를 바꿨으면
+  //   옛 스냅샷으로 덮어쓰지 않도록 저장 차단. 수동 저장(!skipReload)에만 적용(자동저장은 가드 생략).
+  if (!skipReload && state.shipment && state._prodBaseline && Object.keys(state._prodBaseline).some(k => !k.endsWith('_sid'))) {
+    let st = null;
+    try { st = await checkProductsStale(); } catch (e) { st = null; }
+    if (st && st.stale) {
+      const _list = st.changed.slice(0, 8).join(', ') + (st.changed.length > 8 ? ` 외 ${st.changed.length - 8}건` : '');
+      if (!_on()) { t50OffShipLog(_tg, '저장 차단(쓰기 0) — 최신 아님 · 변경된 제품: ' + _list); return false; }
+      if (typeof toastWarn === 'function') toastWarn('저장 차단 — 최신 아님(다시 불러오기 필요)', { title: '⛔ 변경 충돌' });
+      alert('⛔ 저장 차단 — 이 사서함의 제품이 불러온 뒤 다른 세션/기기에서 변경되었습니다.\n\n변경된 제품: ' + _list + '\n\n옛 데이터로 덮어쓰면 통관 신고값이 오염되므로 저장을 막았습니다.\n상단 [불러오기]로 최신 데이터를 다시 읽은 뒤 저장하세요.');
+      return false;
+    }
+  }
+  // [박스 v3.2.50] 저장 전 박스 무결성 점검 — 무게/CBM 빈 박스 0값 저장·박스번호 미할당 저장으로 인한
+  //   데이터 유실(AP2233 0박스·AP2968/AP1520 34~48 무게0) 방지. 자동저장(skipReload) 경로는 건너뜀.
+  //   [6판 L1] 점검 대상 = 고정한 박스 · 제품. 확인이 필요한데 화면이 다른 사서함이면 묻지 않고 저장 안 함(쓰기 0 · 로그 1줄).
+  if (!skipReload && _tg.id) {
+    const _bn = _tg.boxKeys;
+    const _hasProducts = (_tg.products || []).length > 0;
+    if (_hasProducts && _bn.length === 0) {
+      if (!_on()) { t50OffShipLog(_tg, '저장 안 함(쓰기 0) — 박스번호 미할당 확인이 필요'); return false; }
+      if (!confirm('⚠ 박스번호가 할당된 제품이 없습니다.\n이대로 저장하면 박스 정보가 전혀 저장되지 않습니다.\n\n제품 표의 "박스번호" 칸을 먼저 입력하세요 (예: 1, 1-3, 1,2,5).\n\n그래도 저장하시겠습니까?')) {
+        toastWarn('저장 취소 — 박스번호를 입력한 뒤 다시 저장하세요.', { title: '박스 미할당' });
+        return false;
+      }
+    } else if (_bn.length) {
+      const _incomplete = _bn.filter(bn => {
+        const b = _tg.boxes[bn] || {};
+        return !(parseFloat(b.kg) > 0) || !(parseFloat(b.cbm) > 0);
+      }).sort(t50BoxKeyCmp);
+      if (_incomplete.length) {
+        const _list = _incomplete.slice(0, 25).join(', ') + (_incomplete.length > 25 ? ' …' : '');
+        if (!_on()) { t50OffShipLog(_tg, '저장 안 함(쓰기 0) — 무게 · CBM 빈 박스 확인이 필요: ' + _list); return false; }
+        if (!confirm(`⚠ 다음 박스의 무게 또는 CBM(가로·세로·높이)이 비어 있습니다.\n이대로 저장하면 0으로 기록됩니다(데이터 유실):\n\n박스 ${_list}\n(총 ${_incomplete.length}개)\n\n해당 박스의 무게·치수를 입력한 뒤 저장을 권장합니다.\n그래도 저장하시겠습니까?`)) {
+          toastWarn(`저장 취소 — 박스 ${_incomplete.slice(0,8).join(', ')}${_incomplete.length>8?' 외':''}의 무게·치수를 입력하세요.`, { title: '박스 무게/CBM 누락' });
+          return false;
+        }
+      }
+    }
+  }
+  // [2판 G2 · G3] 쓰기 전 Boxes 확인 — 조회 오류 · (파레트/마대인데) 포장종류 필드 없음 = 저장 안 함(Products 포함 쓰기 0)
+  let _t50Pre = null;   // [3판 H3 · 4판 J2/J3] 첫 쓰기 전 Boxes 조회 결과 — 박스 단계(5)는 쓰기 직전 다시 읽고, 실패하면 이 결과로 진행
+  if (_tg.id) {
+    _t50Pre = await t50BoxSavePreflight(_tg);   // [6판 L1] 고정한 대상
+    if (_t50Pre.why) {
+      if (!_on()) { t50OffShipLog(_tg, '저장 안 함(쓰기 0) — ' + _t50Pre.why); return false; }
+      document.getElementById('savedBanner').style.display = 'none'; t50SaveBlockedBanner(_t50Pre.why); state.lastSaveError = _t50Pre.why; return false;
+    }
+  }
+  _log('━━━━━━━━━━━━━━━━━━━━━━━━━━', 'dim');
+  _log('저장 시작...', 'info');
+  if (_on()) document.getElementById('savedBanner').style.display = 'none';
+  // [E v3.2.49] 저장 단계 추적 — 실패 시 어느 단계에서 끊겼는지 빨간 배너에 표시.
+  //   단일 try라 앞 단계가 throw하면 뒤(작업비·박스)가 통째 미실행 → 직원 "입력했는데 저장 안 됨".
+  let _saveStep = '환율·BL(Shipments)';
+  if (_on()) { const eb = document.getElementById('saveErrorBanner'); if (eb) eb.style.display = 'none'; }
+
+  try {
+    // 1. Shipment 환율 업데이트
+    if (state.modifiedShipment || true) {  // 항상 저장 (환율이 핵심)
+      _log('Shipments 업데이트...', 'dim');
+      const _s1 = t50Val(_pl.ship), blNumber = _s1.blNumber;   // [6판 L1] 시작 때 만든 쓰기 내용(환율 · BL · 테이프색상)
+      await api('PATCH', `/${TABLES.Shipments}/${_tg.id}`, {
+        fields: _s1.shipFields
+      });
+      _log('✓ 환율 저장됨' + (blNumber ? ` · BL: ${blNumber}` : ''), 'ok');
+      // v3.2.49 [Phase 1-G]: 선적항·선명·대조확인 = 신규 필드 → 별도 PATCH(try/catch).
+      //   필드 미생성(scope 403) 시에도 위 핵심 저장이 깨지지 않도록 분리.
+      try {
+        const _g = t50Val(_pl.g), sf = _g.sf, gFields = _g.gFields, _ordersSyncTo = _g.ordersSyncTo;   // [6판 L1] 시작 때 만든 내용
+        if (_g.publishedWarn) {
+          if (_on()) toastWarn('발행된 건의 선적일 변경 — 업로드된 서류 번호와 달라질 수 있으니 재확인', { title: '⚠ 발행건 변경' });
+        } else if (_g.seqReset) {
+          sf['인보이스순번'] = 0;   // 미발행 → 무효화. 다음 최종 다운로드가 바뀐 그룹에서 max+1 재부여
+          if (_on() && typeof toastInfo === 'function') toastInfo('선적일 변경 — 인보이스 순번 무효화. 다음 최종 다운로드 때 새 그룹에서 재부여');
+        }
+        await api('PATCH', `/${TABLES.Shipments}/${_tg.id}`, { fields: gFields, typecast: true });
+        // [B v3.2.62] Orders.실제출고요청일 = Shipments.선적일 동기화(정본 일치). 연결된 전체 주문 중 다른 날짜만 PATCH.
+        if (_ordersSyncTo) {
+          const toFix = _g.toFix;
+          // [v3.2.255 #8] ★루프는 완주 — 한 건이 실패해도 나머지 주문 동기화를 끊지 않고, 실패분만 모아 요약 표시.
+          const _ordFail = [];
+          for (const o of toFix) {
+            try {
+              await api('PATCH', `/${TABLES.Orders}/${o.id}`, { fields: { '실제출고요청일': _ordersSyncTo }, typecast: true });
+              o.fields['실제출고요청일'] = _ordersSyncTo;
+            } catch (oe) { _ordFail.push(((o.fields || {})['주문번호']) || o.id); }
+          }
+          const _okN = toFix.length - _ordFail.length;
+          if (_okN) _log(`✓ Orders 실제출고요청일 ${_okN}건 → ${_ordersSyncTo} 동기화(부킹·정산 일치)`, 'ok');
+          if (_ordFail.length) {
+            _log(`✗ Orders 실제출고요청일 ${_ordFail.length}건 저장 실패: ${_ordFail.join(', ')} — 부킹·정산 날짜가 어긋납니다`, 'err');
+            if (_on() && typeof toastWarn === 'function') toastWarn(`⚠ Orders 실제출고요청일 ${_ordFail.length}건 저장 실패: ${_ordFail.join(', ')}\n부킹요약·정산 날짜가 사서함과 어긋난 상태입니다.`, { title: '⚠ 동기화 실패', duration: 9000 });
+          }
+        }
+      } catch (ge) {
+        // [v3.2.255 #8] console만 → 로그 패널 + 사용자 표시. 선적항·선명·대조확인상태는 IP/BL 삼각대조 정본.
+        _log('✗ 선적항/선명/대조확인/Orders동기화 저장 실패 — ' + ge.message + ' (Airtable 5필드 미생성 가능)', 'err');
+        if (_on() && typeof toastWarn === 'function') toastWarn('⚠ 선적항·선명·대조확인 저장 실패 — ' + ge.message + '\n서류 대조 정보가 저장되지 않았습니다(수동 확인 필요).', { title: '⚠ 저장 실패', duration: 9000 });
+        console.warn('[Phase1-G] 선적항/선명/대조/Orders동기화 저장 실패:', ge.message);
+      }
+    }
+
+    // 2. Products 업데이트 (적용FTA, 박스번호, 단가USD/합계USD — 직원 권한 필드만)
+    //    읽기 전용 전환(2026-05-23): HS코드/Description/Material/세율은 관세사 페이지가 확정·저장하므로
+    //    인보이스 도구는 더 이상 이 필드들을 PATCH하지 않는다(관세사 확정값 경합 방지).
+    _saveStep = '제품(Products)';
+    const productUpdates = t50Val(_pl.prod);   // [6판 L1] 시작 때 만든 내용(만드는 식 = _t50SaveAllPlan · 5판 그대로)
+
+    if (productUpdates.length) {
+      _log(`Products 업데이트 ${productUpdates.length}건...`, 'dim');
+      for (let i = 0; i < productUpdates.length; i += 10) {
+        const batch = productUpdates.slice(i, i + 10);
+        await api('PATCH', `/${TABLES.Products}`, { records: batch, typecast: true });
+        await sleep(220);
+      }
+      _log(`✓ Products ${productUpdates.length}건 저장됨`, 'ok');
+    }
+
+    // [v3.2.143] ★수동분할 신규 제품 create (POST) — 상품ID(_s{n})·Order·속성. 행 입력값 우선.
+    const productCreates = t50Val(_pl.creates);   // [6판 L1] 시작 때 만든 내용
+    if (productCreates.length) {
+      _saveStep = '수동분할 제품 생성';
+      _log(`수동분할 신규 제품 ${productCreates.length}건 생성...`, 'dim');
+      for (const _c of productCreates) {
+        const p = _c.p, createFields = t50Val(_c.r);
+        const res = await api('POST', `/${TABLES.Products}`, { records: [{ fields: createFields }], typecast: true });
+        const newId = res && res.records && res.records[0] && res.records[0].id;
+        if (newId) {
+          if (_on()) state.modifiedProducts.delete(p.id);   // [6판 L1] state 반영 = 화면 = 대상일 때만
+          p.id = newId; delete p._isNew;
+          Object.assign(p.fields, createFields);
+          if (_on() && state._prodBaseline) state._prodBaseline[newId] = _prodFingerprint(p.fields);
+        }
+        await sleep(220);
+      }
+      _log(`✓ 수동분할 제품 ${productCreates.length}건 생성됨`, 'ok');
+    }
+
+    // 3. HSMapping 학습(영문명+재질→HS코드·세율 누적)은 관세사 페이지(agent.js)가 담당.
+    //    읽기 전용 전환(2026-05-23): 인보이스 도구는 HS/세율을 표시만 하므로 학습 쓰기 제거.
+
+    // 4. CostItems: 새/수정/삭제
+    _saveStep = '작업비(CostItems)';
+    // 4a. 새 행 create
+    const recordsToCreate = t50Val(_pl.costNew);   // [6판 L1] 시작 때 만든 내용
+
+    if (recordsToCreate.length) {
+      _log(`CostItems 신규 ${recordsToCreate.length}건 추가...`, 'dim');
+      for (let i = 0; i < recordsToCreate.length; i += 10) {
+        const batch = recordsToCreate.slice(i, i + 10);
+        await api('POST', `/${TABLES.CostItems}`, { records: batch, typecast: true });
+        await sleep(220);
+      }
+      _log(`✓ CostItems ${recordsToCreate.length}건 추가됨`, 'ok');
+    }
+
+    // 4b. 기존 행 update
+    const updates = t50Val(_pl.costUpd);   // [6판 L1] 시작 때 만든 내용
+
+    if (updates.length) {
+      _log(`CostItems 수정 ${updates.length}건...`, 'dim');
+      for (let i = 0; i < updates.length; i += 10) {
+        const batch = updates.slice(i, i + 10);
+        await api('PATCH', `/${TABLES.CostItems}`, { records: batch, typecast: true });
+        await sleep(220);
+      }
+      _log(`✓ CostItems ${updates.length}건 수정됨`, 'ok');
+    }
+
+    // 4c. 삭제
+    const _costDel = t50Val(_pl.costDel);   // [6판 L1] 시작 때 고정
+    if (_costDel.length) {
+      _log(`CostItems 삭제 ${_costDel.length}건...`, 'dim');
+      for (const id of _costDel) {
+        await api('DELETE', `/${TABLES.CostItems}/${id}`);
+        await sleep(220);
+      }
+      _log(`✓ CostItems ${_costDel.length}건 삭제됨`, 'ok');
+    }
+
+    // 5. Boxes upsert (사용자 입력한 CBM/KG/치수)
+    _saveStep = '박스(Boxes)';
+    const boxNums = _tg.boxKeys;   // [6판 L1] 시작 때 고정한 박스(새 박스 배송값 채우기 · 저장 필드도 시작 때 = t50SaveTarget)
+    if (boxNums.length) {
+      _log(`Boxes 저장 ${boxNums.length}건...`, 'dim');
+      const _bx = await upsertBoxesByShipment(t50BoxRecordsNow(_tg), _t50Pre);   // [3판 H3 · 4판 J3] 첫 조회 결과(다시 읽기 실패 때) · [B v3.2.64] (Shipment,순번) 안정키 — 이름 변경 중복/고아 방지·자가정리
+      _log(`✓ Boxes 저장됨 (갱신 ${_bx.patched}·생성 ${_bx.created}·정리 ${_bx.deleted})`, 'ok');
+    }
+
+    // 6. 부대비용 CostItems 추가 (v3.0.6: 자동 고정값, "OVERHEAD" prefix로 식별)
+    const overheadRecords = t50Val(_on() ? t50Cap(_t50OverheadRecords) : _pl.over);   // [6판 L1] 화면 = 대상 = 5판처럼 이 단계의 화면 값 · 다르면 시작 때 만든 내용
 
     if (overheadRecords.length) {
-      log(`부대비용 / CO ${overheadRecords.length}건 저장...`, 'dim');
+      _log(`부대비용 / CO ${overheadRecords.length}건 저장...`, 'dim');
       // 기존 항목ID로 upsert
       for (let i = 0; i < overheadRecords.length; i += 10) {
         const batch = overheadRecords.slice(i, i + 10);
@@ -12514,15 +12597,16 @@ async function _t50SaveAllRun(skipReload) {
         });
         await sleep(220);
       }
-      log(`✓ 부대비용 ${overheadRecords.length}건 저장됨`, 'ok');
+      _log(`✓ 부대비용 ${overheadRecords.length}건 저장됨`, 'ok');
     }
 
     // 6. 고객 정보 저장 (사서함번호 키로 upsert)
     _saveStep = '고객정보(Customers)';
-    await saveCustomer();
+    if (_on()) await saveCustomer();   // [6판 L1] 화면 = 대상일 때만(고객 정보는 화면 값 · 자체 자동 저장 있음) — 다르면 Customers 쓰기 0
 
-    log('━━━━━━━━━━━━━━━━━━━━━━━━━━', 'dim');
-    log('✅ 모든 저장 완료!', 'ok');
+    _log('━━━━━━━━━━━━━━━━━━━━━━━━━━', 'dim');
+    _log('✅ 모든 저장 완료!', 'ok');
+    if (!_on()) { t50OffShipLog(_tg, '저장 끝(고객 정보 · 다시 불러오기 안 함)'); return true; }
     document.getElementById('savedBanner').style.display = 'block';
 
     // 다시 로드 (Bug1: skipReload=true면 생략 — 고객 전송 경로 속도 개선)
@@ -12530,9 +12614,10 @@ async function _t50SaveAllRun(skipReload) {
     return true;   // v3.0.2: 성공 신호 (shareToCustomer 자동 저장에서 사용)
 
   } catch (e) {
-    state.lastSaveError = e.message;   // shareToCustomer 등에서 실제 원인 표시용
-    log('❌ 저장 오류: ' + e.message, 'err');
+    if (_on()) state.lastSaveError = e.message;   // shareToCustomer 등에서 실제 원인 표시용
+    _log('❌ 저장 오류: ' + e.message, 'err');
     console.error(e);
+    if (!_on()) { t50OffShipLog(_tg, `저장 실패 — [${_saveStep}] 단계에서 중단 · ` + String(e.message || '').slice(0, 160)); return false; }
     // [E v3.2.49] 요란한 빨간 배너 — 옛버전은 로그 한 줄뿐이라 직원이 못 보고 "저장됐다" 착각(silent fail).
     //   어느 단계에서 끊겼는지 + 이후 단계(작업비·박스 등) 미저장 경고 + 권한 힌트.
     try {
