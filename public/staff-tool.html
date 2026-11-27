@@ -12067,7 +12067,49 @@ async function fetchOfficialRates(forceOverwrite) {
 }
 
 // ========== 저장 ==========
-function saveAll(skipReload) { return t50SaveSerial('저장', () => _t50SaveAllRun(skipReload), false); }   // [5판 K1] 박스 쓰는 저장 한 줄 세우기
+// [8판 P1] 전체 저장(saveAll · 모든 호출 꼴)이 불린 순간부터(줄에서 기다리는 시간 포함) 끝날 때까지 화면 잠금 — 사람의 마우스 · 키보드 · 탭 이동 입력 0.
+// 저장이 띄우는 확인 대화상자(confirm · alert)는 그대로 답함 · 30초 뒤 문구만(자동 해제 없음) · 박스 자동 저장(autoSaveBox)은 잠그지 않음.
+let _t50LockN = 0, _t50LockSlowTimer = null, _t50LockInert = [];
+// [8판 P1 · 시험에서 찾은 구멍] inert · 이벤트 차단만으로는 스크립트형 「선택」(값 설정 + 프로그램 이벤트)이 사서함 선택 칸을 바꿔 저장 끝 다시 불러오기가 다른 사서함을 읽음 →
+//   잠근 몸통 자식에 aria-disabled="true" 도 건다(안의 입력 칸 · 선택 · 버튼 = 「사용 불가」 · 잠금 중 새로 그린 칸 포함). 앱은 이 속성을 쓰지 않음 · 풀 때 이번에 건 것만 지움.
+let _t50LockAria = [];
+const T50_LOCK_SLOW_MS = 30000;
+const T50_LOCK_SLOW_MSG = '저장 응답이 늦어지고 있습니다. 끝나지 않으면 새로고침해 주십시오(저장되지 않은 입력은 사라집니다).';
+function t50LockOn() {
+  if (_t50LockN === 0) { const a0 = document.activeElement; if (a0 && a0 !== document.body && typeof a0.blur === 'function') a0.blur(); }   // 잠그기 전에 — 마지막 입력의 change 가 막히지 않게
+  if (_t50LockN++ !== 0) return;
+  let ov = document.getElementById('t50SaveLock');
+  if (!ov) {
+    ov = document.createElement('div'); ov.id = 't50SaveLock';
+    ov.style.cssText = 'position:fixed; inset:0; z-index:99998; background:rgba(26,51,88,0.35); display:flex; align-items:center; justify-content:center; cursor:wait';
+    ov.setAttribute('role', 'alertdialog'); ov.setAttribute('aria-modal', 'true'); ov.setAttribute('aria-busy', 'true'); ov.setAttribute('aria-live', 'assertive');
+    const box = document.createElement('div');
+    box.style.cssText = 'background:#fff; color:#1A3358; padding:20px 28px; border-radius:8px; box-shadow:0 4px 18px rgba(0,0,0,.25); font-size:16px; font-weight:700; max-width:520px; text-align:center';
+    box.appendChild(document.createTextNode('💾 저장 중…'));
+    const slow = document.createElement('div'); slow.id = 't50SaveLockSlow';
+    slow.style.cssText = 'display:none; margin-top:10px; font-size:13px; font-weight:400; color:#b00020; line-height:1.5';
+    box.appendChild(slow); ov.appendChild(box); document.body.appendChild(ov);
+  } else {
+    ov.style.display = 'flex';
+    const slow = document.getElementById('t50SaveLockSlow'); if (slow) { slow.style.display = 'none'; slow.textContent = ''; }
+  }
+  Array.from(document.body.children).forEach(el => { if (el !== ov && el.id !== 'toastContainer') { if (!el.hasAttribute('inert')) { el.setAttribute('inert', ''); _t50LockInert.push(el); } if (el.getAttribute('aria-disabled') !== 'true') { el.setAttribute('aria-disabled', 'true'); _t50LockAria.push(el); } } });
+  const active = document.activeElement; if (active && active !== document.body && typeof active.blur === 'function') active.blur();
+  _t50LockSlowTimer = setTimeout(() => { if (_t50LockN) { const slow = document.getElementById('t50SaveLockSlow'); if (slow) { slow.textContent = T50_LOCK_SLOW_MSG; slow.style.display = 'block'; } } }, T50_LOCK_SLOW_MS);
+}
+function t50LockOff() {
+  if (!_t50LockN) return;
+  if (--_t50LockN > 0) return;
+  clearTimeout(_t50LockSlowTimer); _t50LockSlowTimer = null;
+  _t50LockAria.forEach(el => el.removeAttribute('aria-disabled')); _t50LockAria = [];
+  _t50LockInert.forEach(el => el.removeAttribute('inert')); _t50LockInert = [];
+  const ov = document.getElementById('t50SaveLock'); if (ov) ov.style.display = 'none';
+  const slow = document.getElementById('t50SaveLockSlow'); if (slow) { slow.style.display = 'none'; slow.textContent = ''; }
+}
+function t50SaveLocked() { return _t50LockN > 0; }
+function _t50LockGuard(e) { if (!_t50LockN || !e.isTrusted) return; const ov = document.getElementById('t50SaveLock'); if (ov && e.target && ov.contains(e.target)) return; e.preventDefault(); e.stopImmediatePropagation(); if (e.type === 'focusin' && e.target && typeof e.target.blur === 'function') e.target.blur(); }
+['keydown','keypress','keyup','beforeinput','input','change','paste','cut','drop','dragstart','mousedown','mouseup','click','dblclick','auxclick','contextmenu','pointerdown','pointerup','touchstart','touchend','submit','focusin'].forEach(t => window.addEventListener(t, _t50LockGuard, true));
+function saveAll(skipReload) { t50LockOn(); try { const p = t50SaveSerial('저장', () => _t50SaveAllRun(skipReload), false); p.then(t50LockOff, t50LockOff); return p; } catch (e) { t50LockOff(); throw e; } }   // [5판 K1] 박스 쓰는 저장 한 줄 세우기 · [8판 P1] 불린 순간부터 끝(성공 · 실패 · 예외 · 취소)까지 화면 잠금
 // [6판 L1] 전체 저장 쓰기 내용 고정 — 저장이 시작할 때(첫 await 전) 화면 · state 에서 쓰기 내용을 모두 만든다. 만드는 식은 5판 각 단계 그대로(위치만 앞으로).
 //   만들다 오류가 나면 그 단계 쓰기 자리에서 던진다(t50Val) — 앞 단계 쓰기 · 오류 배너 단계명이 5판과 같다. 안내(toast) · 화면 반영은 쓰기 단계에서.
 function t50Cap(fn) { try { return { v: fn() }; } catch (e) { return { e }; } }
@@ -12236,7 +12278,6 @@ function _t50SaveAllPlan() {
         if (_imgUrl) createFields['상품이미지'] = [{ url: _imgUrl }];
         return createFields;
   }) })));
-  const _costRows = [];   // [7판 M1] 이 저장이 만드는 작업비 새 줄(화면 행) — 늦은 입력으로 다시 불러오지 않을 때 그 줄에 만든 레코드 ID 를 줌
   P.costNew = t50Cap(() => {
     const recordsToCreate = [];
     document.querySelectorAll('#costBody tr').forEach(tr => {
@@ -12274,11 +12315,9 @@ function _t50SaveAllPlan() {
       // (구버전 호환) productId가 우연히 실제 Product 레코드 ID 형식이면 링크에도 넣어둠. 일반 주문키엔 적용 X.
       if (productId && /^rec[A-Za-z0-9]{14}$/.test(productId)) fields['Product'] = [productId];
       recordsToCreate.push({ fields });
-      _costRows.push(tr);
     });
     return recordsToCreate;
   });
-  P.costNewRows = _costRows;
   P.costUpd = t50Cap(() => {
     const updates = [];
     document.querySelectorAll('#costBody tr').forEach(tr => {
@@ -12317,7 +12356,6 @@ function _t50SaveAllPlan() {
     return updates;
   });
   P.costDel = t50Cap(() => [...state.deletedCostIds]);
-  P.prodFields = t50Cap(() => { const o = {}; state.products.forEach(p => { o[p.id] = Object.assign({}, p.fields); }); return o; });   // [7판 M1] 기준선(다시 불러오지 않을 때) 계산용 시작 때 제품 값
   P.over = t50Cap(_t50OverheadRecords);
   return P;
 }
@@ -12390,44 +12428,6 @@ function _t50OverheadRecords() {
       });
     }
     return overheadRecords;
-}
-// [7판 M1] 늦은 입력 구별 — 이 저장이 실제로 쓴 내용(시작 때 만든 쓰기 내용 · 보낸 박스 · 부대비용) vs 지금 화면이 쓸 내용.
-//   저장이 스스로 바꾸는 것(인보이스순번 무효화 · 주문 날짜 동기화 · 새로 만든 제품 · 박스 레코드 ID · 배송값 · 작업비 항목ID 시각)은 뺀다.
-function t50LateEdits(P0, wrote, tg) {
-  const P1 = _t50SaveAllPlan();
-  const val = r => (r && r.e) ? 'E:' + String((r.e && r.e.message) || r.e) : (r ? r.v : null);
-  const sig = (P, boxRecs, over) => {
-    const g = val(P.g); let gf = g;
-    if (g && typeof g === 'object') { gf = Object.assign({}, g.gFields); delete gf['인보이스순번']; }
-    const prod = Array.isArray(val(P.prod)) ? val(P.prod).filter(u => !wrote.created.has(u.id)) : val(P.prod);
-    const bx = (boxRecs || []).map(r => { const f = Object.assign({}, r.fields); delete f['배송방식']; return f; });
-    return JSON.stringify([val(P.ship), gf, prod, val(P.costNew), val(P.costUpd), val(P.costDel), bx, over]).replace(/_\d{13}_[a-z0-9]{3}/g, '');
-  };
-  const keys = Object.keys(state.boxes || {}).sort(t50BoxKeyCmp);
-  const nowBoxes = keys.map(bn => ({ fields: t50BoxRecordFields(bn, state.boxes[bn] || {}, tg.name) }));
-  return sig(P0, wrote.boxes, wrote.over) !== sig(P1, nowBoxes, val(t50Cap(_t50OverheadRecords)));
-}
-// [7판 M1] 늦은 입력을 남길 때(다시 불러오기 안 함) — 이 저장이 쓴 것만 화면 기록에 반영해 다음 저장이 중복 생성 · 이미 지운 레코드 재삭제 · 거짓 「최신 아님」 차단을 하지 않게. 그리고 안내.
-function t50KeepLateEdits(P0, wrote) {
-  (P0.costNewRows || []).forEach((tr, k) => {   // 이 저장이 만든 작업비 레코드 = 그 줄을 기존 줄로(다음 저장은 지금 값으로 수정) · 그 사이 지운 새 줄 = 만든 레코드를 다음 저장이 지움
-    const id = wrote.costNewIds[k]; if (!id) return;
-    if (tr.isConnected) { tr.dataset.isNew = '0'; tr.dataset.recordId = id; state.modifiedCostIds.add(id); const q = state.newCostRows.findIndex(c => !c.id); if (q >= 0) state.newCostRows.splice(q, 1); }
-    else state.deletedCostIds.add(id);
-  });
-  (Array.isArray(P0.costDel.v) ? P0.costDel.v : []).forEach(id => state.deletedCostIds.delete(id));   // 이 저장이 지운 작업비
-  const pf = P0.prodFields.v || {};   // 이 저장이 쓴 제품 = 메모리 값 · 기준선을 쓴 뒤 값으로(다시 불러오지 않으므로) — 저장 시작 뒤 바뀐 칸(늦은 입력)은 화면 값 그대로
-  const byId = {}; (state.products || []).forEach(p => { byId[p.id] = p; });
-  (Array.isArray(P0.prod.v) ? P0.prod.v : []).forEach(u => {
-    const p = byId[u.id], st = pf[u.id] || {};
-    if (p) Object.keys(u.fields).forEach(k => { if (String(p.fields[k] == null ? '' : p.fields[k]) === String(st[k] == null ? '' : st[k])) p.fields[k] = u.fields[k]; });
-    if (state._prodBaseline && state._prodBaseline[u.id] != null) state._prodBaseline[u.id] = _prodFingerprint(Object.assign({}, st, u.fields));
-  });
-  if (typeof updateModifiedCounter === 'function') updateModifiedCounter();
-  const msg = '저장됨 — 단, 저장하는 동안 입력한 값은 아직 저장되지 않았습니다(화면에 그대로 둠 · 다시 불러오지 않음). [저장]을 한 번 더 누르세요.';
-  try { log('⚠ ' + msg, 'err'); } catch (_) {}
-  const sb = document.getElementById('savedBanner');
-  if (sb) { sb.dataset.t50Late = '1'; sb.textContent = '✅ 저장 완료 — ⚠ 저장 중에 입력한 값은 아직 저장 안 됨([저장]을 한 번 더)'; sb.style.display = 'block'; }
-  if (typeof toastWarn === 'function') toastWarn(msg, { title: '⚠ 미저장 입력 있음', duration: 12000 });
 }
 async function _t50SaveAllRun(skipReload) {
   if (state.shipment && t50MixedBlock('저장')) return false;   // [v3.2.259 T-0050] 한 주문 안 박스 · 파레트 · 마대 섞임 = 경고 · 저장 0
@@ -12557,7 +12557,6 @@ async function _t50SaveAllRun(skipReload) {
     }
 
     // [v3.2.143] ★수동분할 신규 제품 create (POST) — 상품ID(_s{n})·Order·속성. 행 입력값 우선.
-    const _wrote = { created: new Set(), costNewIds: [], boxes: [], over: [] };   // [7판 M1] 이 저장이 실제로 쓴 것(늦은 입력 구별용)
     const productCreates = t50Val(_pl.creates);   // [6판 L1] 시작 때 만든 내용
     if (productCreates.length) {
       _saveStep = '수동분할 제품 생성';
@@ -12568,7 +12567,7 @@ async function _t50SaveAllRun(skipReload) {
         const newId = res && res.records && res.records[0] && res.records[0].id;
         if (newId) {
           if (_on()) state.modifiedProducts.delete(p.id);   // [6판 L1] state 반영 = 화면 = 대상일 때만
-          p.id = newId; delete p._isNew; _wrote.created.add(newId);
+          p.id = newId; delete p._isNew;
           Object.assign(p.fields, createFields);
           if (_on() && state._prodBaseline) state._prodBaseline[newId] = _prodFingerprint(p.fields);
         }
@@ -12589,8 +12588,7 @@ async function _t50SaveAllRun(skipReload) {
       _log(`CostItems 신규 ${recordsToCreate.length}건 추가...`, 'dim');
       for (let i = 0; i < recordsToCreate.length; i += 10) {
         const batch = recordsToCreate.slice(i, i + 10);
-        const _cr = await api('POST', `/${TABLES.CostItems}`, { records: batch, typecast: true });
-        batch.forEach((_, k) => _wrote.costNewIds.push(((_cr && _cr.records) || [])[k] ? _cr.records[k].id : ''));   // [7판 M1]
+        await api('POST', `/${TABLES.CostItems}`, { records: batch, typecast: true });
         await sleep(220);
       }
       _log(`✓ CostItems ${recordsToCreate.length}건 추가됨`, 'ok');
@@ -12625,15 +12623,13 @@ async function _t50SaveAllRun(skipReload) {
     const boxNums = _tg.boxKeys;   // [6판 L1] 시작 때 고정한 박스(새 박스 배송값 채우기 · 저장 필드도 시작 때 = t50SaveTarget)
     if (boxNums.length) {
       _log(`Boxes 저장 ${boxNums.length}건...`, 'dim');
-      _wrote.boxes = t50BoxRecordsNow(_tg);   // [7판 M1]
-      const _bx = await upsertBoxesByShipment(_wrote.boxes, _t50Pre);   // [3판 H3 · 4판 J3] 첫 조회 결과(다시 읽기 실패 때) · [B v3.2.64] (Shipment,순번) 안정키 — 이름 변경 중복/고아 방지·자가정리
+      const _bx = await upsertBoxesByShipment(t50BoxRecordsNow(_tg), _t50Pre);   // [3판 H3 · 4판 J3] 첫 조회 결과(다시 읽기 실패 때) · [B v3.2.64] (Shipment,순번) 안정키 — 이름 변경 중복/고아 방지·자가정리
       _log(`✓ Boxes 저장됨 (갱신 ${_bx.patched}·생성 ${_bx.created}·정리 ${_bx.deleted})`, 'ok');
     }
 
     // 6. 부대비용 CostItems 추가 (v3.0.6: 자동 고정값, "OVERHEAD" prefix로 식별)
     // [7판 M1] 부대비용 = 시작 때 만든 내용(한 저장의 쓰기 = 같은 시점 입력). 예외: 화면 = 대상이고 저장 중 「4. 배송방식」이 바뀌었으면 그 단계의 화면 값(6판 sm1 · §17-1 예외 그대로).
     const overheadRecords = t50Val((_on() && ((state.shipment.fields['배송방식'] || '') !== _tg.shipM0)) ? t50Cap(_t50OverheadRecords) : _pl.over);
-    _wrote.over = overheadRecords;
 
     if (overheadRecords.length) {
       _log(`부대비용 / CO ${overheadRecords.length}건 저장...`, 'dim');
@@ -12657,9 +12653,6 @@ async function _t50SaveAllRun(skipReload) {
     _log('━━━━━━━━━━━━━━━━━━━━━━━━━━', 'dim');
     _log('✅ 모든 저장 완료!', 'ok');
     if (!_on()) { t50OffShipLog(_tg, '저장 끝(고객 정보 · 다시 불러오기 안 함)'); return true; }
-    // [7판 M1] 저장이 시작한 뒤 들어온 입력(지금 화면이 쓸 내용 ≠ 이 저장이 쓴 내용)이 있으면 다시 불러오기 · 기준선 초기화로 지우지 않는다 — 화면에 남기고 안내 · 뒤따르는 저장이 씀.
-    if (_tg.id && t50LateEdits(_pl, _wrote, _tg)) { t50KeepLateEdits(_pl, _wrote); return true; }
-    { const _sb = document.getElementById('savedBanner'); if (_sb.dataset.t50Late) { _sb.textContent = t('msg.saved'); delete _sb.dataset.t50Late; } }
     document.getElementById('savedBanner').style.display = 'block';
 
     // 다시 로드 (Bug1: skipReload=true면 생략 — 고객 전송 경로 속도 개선)
