@@ -7129,8 +7129,10 @@ function t50OffShipLog(tg, what) { try { log(`ℹ ${what} — 저장 대상 ${tg
 // [5판 K1] 같은 탭에서 박스를 쓰는 저장(박스 자동 저장 · 전체 저장)은 한 번에 하나만 — 뒤에 온 저장은 앞 저장이 끝난 뒤(성공 · 실패 · 예외 모두)
 //   첫 조회부터 시작한다(그때의 화면 값). 앞이 예외로 끝나도 줄은 이어진다(교착 0). 기다리는 동안 사서함이 바뀌면 그 저장은 쓰기 0 으로 끝낸다.
 let _t50SaveChain = Promise.resolve();
+let _t50SaveQN = 0;   // [9판 Q1] 줄에 있는(진행 중 · 기다리는 중) 박스 쓰는 저장 수 — 사용자 불러오기는 0 이 될 때까지 기다림(t50FinishWrites)
 function t50SaveSerial(label, fn, skipRet) {
   const sid = (state.shipment && state.shipment.id) || '';
+  _t50SaveQN++;
   const run = _t50SaveChain.then(() => {
     if (((state.shipment && state.shipment.id) || '') !== sid) {
       const why = `${label} 취소 — 기다리는 동안 사서함이 바뀌었습니다(쓰기 0 · 그 사서함을 다시 열어 저장하세요)`;
@@ -7140,6 +7142,7 @@ function t50SaveSerial(label, fn, skipRet) {
     }
     return fn();
   });
+  run.then(() => { _t50SaveQN--; }, () => { _t50SaveQN--; });
   _t50SaveChain = run.catch(() => {});
   return run;
 }
@@ -12075,7 +12078,7 @@ let _t50LockN = 0, _t50LockSlowTimer = null, _t50LockInert = [];
 let _t50LockAria = [];
 const T50_LOCK_SLOW_MS = 30000;
 const T50_LOCK_SLOW_MSG = '저장 응답이 늦어지고 있습니다. 끝나지 않으면 새로고침해 주십시오(저장되지 않은 입력은 사라집니다).';
-function t50LockOn() {
+function t50LockOn(msg) {
   if (_t50LockN === 0) { const a0 = document.activeElement; if (a0 && a0 !== document.body && typeof a0.blur === 'function') a0.blur(); }   // 잠그기 전에 — 마지막 입력의 change 가 막히지 않게
   if (_t50LockN++ !== 0) return;
   let ov = document.getElementById('t50SaveLock');
@@ -12085,12 +12088,13 @@ function t50LockOn() {
     ov.setAttribute('role', 'alertdialog'); ov.setAttribute('aria-modal', 'true'); ov.setAttribute('aria-busy', 'true'); ov.setAttribute('aria-live', 'assertive');
     const box = document.createElement('div');
     box.style.cssText = 'background:#fff; color:#1A3358; padding:20px 28px; border-radius:8px; box-shadow:0 4px 18px rgba(0,0,0,.25); font-size:16px; font-weight:700; max-width:520px; text-align:center';
-    box.appendChild(document.createTextNode('💾 저장 중…'));
+    const tx = document.createElement('span'); tx.id = 't50SaveLockText'; tx.textContent = msg || '💾 저장 중…'; box.appendChild(tx);
     const slow = document.createElement('div'); slow.id = 't50SaveLockSlow';
     slow.style.cssText = 'display:none; margin-top:10px; font-size:13px; font-weight:400; color:#b00020; line-height:1.5';
     box.appendChild(slow); ov.appendChild(box); document.body.appendChild(ov);
   } else {
     ov.style.display = 'flex';
+    const tx = document.getElementById('t50SaveLockText'); if (tx) tx.textContent = msg || '💾 저장 중…';
     const slow = document.getElementById('t50SaveLockSlow'); if (slow) { slow.style.display = 'none'; slow.textContent = ''; }
   }
   Array.from(document.body.children).forEach(el => { if (el !== ov && el.id !== 'toastContainer') { if (!el.hasAttribute('inert')) { el.setAttribute('inert', ''); _t50LockInert.push(el); } if (el.getAttribute('aria-disabled') !== 'true') { el.setAttribute('aria-disabled', 'true'); _t50LockAria.push(el); } } });
@@ -12109,7 +12113,50 @@ function t50LockOff() {
 function t50SaveLocked() { return _t50LockN > 0; }
 function _t50LockGuard(e) { if (!_t50LockN || !e.isTrusted) return; const ov = document.getElementById('t50SaveLock'); if (ov && e.target && ov.contains(e.target)) return; e.preventDefault(); e.stopImmediatePropagation(); if (e.type === 'focusin' && e.target && typeof e.target.blur === 'function') e.target.blur(); }
 ['keydown','keypress','keyup','beforeinput','input','change','paste','cut','drop','dragstart','mousedown','mouseup','click','dblclick','auxclick','contextmenu','pointerdown','pointerup','touchstart','touchend','submit','focusin'].forEach(t => window.addEventListener(t, _t50LockGuard, true));
-function saveAll(skipReload) { t50LockOn(); try { const p = t50SaveSerial('저장', () => _t50SaveAllRun(skipReload), false); p.then(t50LockOff, t50LockOff); return p; } catch (e) { t50LockOff(); throw e; } }   // [5판 K1] 박스 쓰는 저장 한 줄 세우기 · [8판 P1] 불린 순간부터 끝(성공 · 실패 · 예외 · 취소)까지 화면 잠금
+// [9판 Q1] 사용자가 시작한 사서함 불러오기(불러오기 · 새로고침 버튼 · 사서함을 차례로 불러오는 일괄 버튼) — 같은 탭의 박스 저장 줄이 비고 남은 「4. 배송방식」 지연 저장이 끝난 뒤에 원래 버튼 동작을 그대로 실행.
+//   기다리는 동안 [저장]과 같은 잠금(문구 「저장 마무리 중…」 · 30초 문구 · 자동 해제 없음) · 앞 쓰기의 성공 · 실패 · 예외와 관계없이 끝나면 풀고 진행. 남은 쓰기가 없으면 손대지 않음(8판과 같음).
+//   loadShipment 함수 자체 · 저장 끝 다시 불러오기 · 일괄 모드 안의 불러오기는 기다리지 않음(교착 0) — 기다림은 이 클릭 처리에만 있다.
+const T50_USER_LOAD_RE = /^\s*(loadShipment\(\)|downloadBatchIp\('(first|co|final)'\)|downloadBatchFreightInvoice\(\)|copyCoRequest\(\)|saveBatchDocs\(\))\s*;?\s*$/;
+function t50WritesPending() { return _t50SaveQN > 0 || Object.keys(_shipMethodSaveTimers).length > 0 || _t50ShipBusy.length > 0; }
+async function t50FinishWrites() {   // 반환 = 기다리는 동안 배송방식 지연 저장 실패가 있었는지
+  let fail = false;
+  for (;;) {
+    while (_t50SaveQN > 0) await _t50SaveChain;
+    Object.keys(_shipMethodSaveTimers).forEach(sid => t50ShipGo(sid));   // 남은 지연 저장 = 지금 바로(사서함마다 · 대상은 M2 그대로)
+    if (_t50ShipBusy.length) { const r = await Promise.all(_t50ShipBusy.map(e => e.p)); if (r.some(ok => !ok)) fail = true; continue; }
+    if (_t50SaveQN > 0) continue;
+    return fail;
+  }
+}
+let _t50FinishBusy = false;
+window.addEventListener('click', e => {
+  const b = (e.target && e.target.closest) ? e.target.closest('[onclick]') : null;
+  if (!b || !T50_USER_LOAD_RE.test(b.getAttribute('onclick') || '')) return;
+  if (!t50WritesPending() && !_t50FinishBusy) { t50ShipDropFailed(); return; }   // 남은 쓰기 없음 = 원래 동작 그대로
+  e.preventDefault(); e.stopImmediatePropagation();
+  if (_t50FinishBusy) return;
+  _t50FinishBusy = true;
+  t50LockOn('💾 저장 마무리 중…');
+  t50FinishWrites().catch(() => true).then(fail => {
+    _t50FinishBusy = false; t50LockOff();
+    if (fail && typeof toastWarn === 'function') toastWarn('「4. 배송방식」 저장이 실패한 변경은 저장되지 않았습니다 — 불러온 화면은 Airtable 값입니다', { title: '⚠ 배송방식 저장 실패' });
+    b.click();   // 원래 버튼 동작(이번에는 남은 쓰기 없음 → 위에서 그대로 통과)
+  });
+}, true);
+// [9판 Q2] [저장]은 잠근 뒤 쓰기 내용을 만들기 전에 지금 사서함의 남은 「4. 배송방식」 지연 저장을 바로 실행하고 끝난 뒤 진행. 실패하면 이번 저장은 쓰기 0 으로 멈춤(배송방식 칸의 실패 표시는 그대로) —
+//   계속하면 Boxes 만 새 값 · Shipments 는 옛 값으로 저장된 뒤 다시 불러온 화면이 옛 값이 되는 조용한 어긋남이 남기 때문. 실패한 지연 저장은 다음 [저장]이 먼저 다시 실행한다.
+function t50ShipFirst(fn) {
+  const w = t50ShipFlushOne(state.shipment && state.shipment.id);
+  if (!w) return fn();
+  return w.then(ok => {
+    if (ok) return fn();
+    const why = '「4. 배송방식」 저장이 실패해 이번 [저장]을 멈췄습니다 — 배송방식 칸의 실패 표시를 확인하고 다시 [저장]하세요(배송방식부터 다시 저장합니다)';
+    const sb = document.getElementById('savedBanner'); if (sb) sb.style.display = 'none';
+    t50SaveBlockedBanner(why); state.lastSaveError = why;
+    return false;
+  });
+}
+function saveAll(skipReload) { t50LockOn(); try { const p = t50SaveSerial('저장', () => t50ShipFirst(() => _t50SaveAllRun(skipReload)), false); p.then(t50LockOff, t50LockOff); return p; } catch (e) { t50LockOff(); throw e; } }   // [5판 K1] 박스 쓰는 저장 한 줄 세우기 · [8판 P1] 불린 순간부터 끝(성공 · 실패 · 예외 · 취소)까지 화면 잠금 · [9판 Q2] 쓰기 내용 만들기 전 배송방식 지연 저장 먼저
 // [6판 L1] 전체 저장 쓰기 내용 고정 — 저장이 시작할 때(첫 await 전) 화면 · state 에서 쓰기 내용을 모두 만든다. 만드는 식은 5판 각 단계 그대로(위치만 앞으로).
 //   만들다 오류가 나면 그 단계 쓰기 자리에서 던진다(t50Val) — 앞 단계 쓰기 · 오류 배너 단계명이 5판과 같다. 안내(toast) · 화면 반영은 쓰기 단계에서.
 function t50Cap(fn) { try { return { v: fn() }; } catch (e) { return { e }; } }
@@ -18093,6 +18140,28 @@ let _forwarderSaveTimer = null;
 //   전환 시: 잔여 슬롯(이전 방식의 overheadAmounts) 즉시 0, §11 재계산, §6·§9 동기화.
 const _shipMethodSaveTimers = {};   // [7판 M2] 사서함 ID → 1초 지연 저장 타이머(사서함마다 따로 — 다른 사서함의 변경이 이 사서함 저장을 지우지 않음)
 const _t50ShipSet = {}; let _t50ShipSeq = 0;   // [7판 M2] 사서함 ID → 직접 변경으로 모든 박스에 준 배송값 { v, n } — 진행 중 저장의 박스 단계가 화면이 바뀐 뒤에도 이 값을 따름(t50BoxRecordsNow)
+// [9판 Q1 · Q2] 남은 「4. 배송방식」 지연 저장 — 사서함 ID → { run, n }(타이머가 부를 것 · 또는 실패해 다음 [저장]이 다시 부를 것). 실행 중 = _t50ShipBusy[{ sid, n, p }](p = 성공 true · 실패 false).
+const _t50ShipRun = {}; const _t50ShipBusy = []; const _t50ShipLastN = {}; let _t50ShipRunSeq = 0;
+function t50ShipGo(sid) {   // 남은 지연 저장을 지금 실행(타이머 시각이 됐을 때와 같은 함수 · 대상 · 값)
+  clearTimeout(_shipMethodSaveTimers[sid]); delete _shipMethodSaveTimers[sid];
+  const it = _t50ShipRun[sid]; delete _t50ShipRun[sid];
+  if (!it) return;
+  const e = { sid, n: it.n, p: null };
+  e.p = Promise.resolve(it.run()).then(ok => ok !== false, () => false).then(ok => {
+    const i = _t50ShipBusy.indexOf(e); if (i >= 0) _t50ShipBusy.splice(i, 1);
+    if (!ok && _t50ShipLastN[sid] === it.n && !_t50ShipRun[sid]) _t50ShipRun[sid] = it;   // 가장 최근 변경이 실패 = 남겨 둠(다음 [저장]이 먼저 다시 실행)
+    return ok;
+  });
+  _t50ShipBusy.push(e);
+}
+function t50ShipFlushOne(sid) {   // 이 사서함의 남은 지연 저장을 바로 실행 · 실행 중인 것까지 끝나기를 기다림 — 없으면 null · 있으면 Promise(가장 최근 변경의 성공 여부)
+  if (!sid) return null;
+  if (_t50ShipRun[sid]) t50ShipGo(sid);
+  const es = _t50ShipBusy.filter(e => e.sid === sid);
+  if (!es.length) return null;
+  return Promise.all(es.map(e => e.p)).then(r => { let k = 0; es.forEach((e, i) => { if (e.n > es[k].n) k = i; }); return r[k]; });
+}
+function t50ShipDropFailed() { Object.keys(_t50ShipRun).forEach(sid => { if (!_shipMethodSaveTimers[sid]) delete _t50ShipRun[sid]; }); }   // 사용자 불러오기 = 화면이 Airtable 값으로 바뀜 → 실패해 남은 것은 버림
 function onShipMethodChange() {
   if (!state.shipment) return;
   const sel = document.querySelector('input[name="shipMethodSelect"]:checked');
@@ -18137,8 +18206,8 @@ function onShipMethodChange() {
   const statusEl = document.getElementById('shipMethodSaveStatus');
   if (statusEl) statusEl.textContent = '⏳ 저장 대기...';
   clearTimeout(_shipMethodSaveTimers[_sid]);
-  _shipMethodSaveTimers[_sid] = setTimeout(async () => {
-    delete _shipMethodSaveTimers[_sid];
+  const _n = ++_t50ShipRunSeq; _t50ShipLastN[_sid] = _n;
+  _t50ShipRun[_sid] = { n: _n, run: async () => {   // [9판 Q1 · Q2] 타이머 · 바로 실행(t50ShipGo) 이 같은 함수 — 반환 true = 성공 · false = 실패
     const _on = () => t50OnShip(_sid);
     try {
       await api('PATCH', `/${TABLES.Shipments}/${_sid}`, {
@@ -18152,11 +18221,14 @@ function onShipMethodChange() {
       }
       if (statusEl && _on()) { statusEl.textContent = '✓ 저장됨 — ' + val + (_nb ? ` (박스 ${_nb}개 같은 값)` : ''); setTimeout(() => { statusEl.textContent = ''; }, 1500); }
       else if (!_on()) { try { log(`ℹ 배송방식 저장 끝(${val}) — 대상 사서함 ${_sid} · 지금 화면은 다른 사서함이라 표시하지 않음`, 'dim'); } catch (_) {} }
+      return true;
     } catch (e) {
       if (statusEl && _on()) statusEl.textContent = '✗ 저장 실패: ' + (e.message || '').substring(0, 60);
       else if (!_on()) { try { log(`⛔ 배송방식 저장 실패(${val}) — 대상 사서함 ${_sid} · ` + String(e.message || '').slice(0, 120), 'err'); } catch (_) {} }
+      return false;
     }
-  }, 1000);
+  } };
+  _shipMethodSaveTimers[_sid] = setTimeout(() => t50ShipGo(_sid), 1000);
 }
 // §10 라디오 동기화 (Shipment 로드 직후·다른 곳에서 배송방식 변경 시 UI 반영)
 function syncShipMethodRadio() {
