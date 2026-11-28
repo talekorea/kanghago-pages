@@ -6171,7 +6171,7 @@ function renderProducts() {
 
   // 이미지 가져오기 버튼 핸들러
   document.querySelectorAll('.img-fetch-btn').forEach(btn => {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', t50UserOp(async () => {   // [11판 S1] 응답 뒤 화면 제품(상품이미지)을 바꿈 = 잠금
       const url = btn.dataset.imgFetch;
       const productId = btn.dataset.productId;
       btn.textContent = t('img.fetching');
@@ -6192,7 +6192,7 @@ function renderProducts() {
         btn.textContent = t('img.failed');
         setTimeout(() => { btn.textContent = t('img.fetch'); btn.disabled = false; }, 2000);
       }
-    });
+    }));
   });
 
   updateModifiedCounter();
@@ -12157,6 +12157,25 @@ function t50ShipFirst(fn) {
   });
 }
 function saveAll(skipReload) { t50LockOn(); try { const p = t50SaveSerial('저장', () => t50ShipFirst(() => _t50SaveAllRun(skipReload)), false); p.then(t50LockOff, t50LockOff); return p; } catch (e) { t50LockOff(); throw e; } }   // [5판 K1] 박스 쓰는 저장 한 줄 세우기 · [8판 P1] 불린 순간부터 끝(성공 · 실패 · 예외 · 취소)까지 화면 잠금 · [9판 Q2] 쓰기 내용 만들기 전 배송방식 지연 저장 먼저
+// [11판 S1] 사용자가 시작한 「기록을 쓰는 작업」(T50_USER_OPS · 응답을 기다린 뒤 [저장]이 쓰는 칸을 쓰거나 · 끝나는 순간의 화면 사서함에 쓰거나 · 화면 기록을 바꾸는 처리기) =
+//   누른 순간부터 끝(성공 · 실패 · 예외 · prompt/confirm 취소)까지 [저장]과 같은 잠금(문구 「💾 처리 중…」 · 30초 문구 · 자동 해제 없음 · 잠금 수 겹침) — 그동안 [저장] · 사서함 불러오기 · 다른 입력은 시작할 수 없다.
+//   사용자 이벤트(click · change · input · keydown · keyup · submit) 처리 중에 불린 때만 잠근다 — 다른 함수가 안에서 부르는 것(일괄 · 저장 끝 · 타이머 뒤)은 원래 그대로. 처리기 안의 저장 · 불러오기 · 다시 그리기 · prompt/confirm/alert 는 그대로.
+const T50_USER_OP_EV = /^(click|change|input|keydown|keyup|submit)$/;
+function t50UserOp(fn) {   // fn 을 감싼 함수 — 사용자 이벤트 중에 불리면 잠그고 fn 의 약속이 끝나면(성공 · 실패) 푼다
+  const w = function (...a) {
+    const ev = window.event;
+    if (!ev || !T50_USER_OP_EV.test(ev.type)) return fn.apply(this, a);
+    t50LockOn('💾 처리 중…');
+    let r;
+    try { r = fn.apply(this, a); } catch (e) { t50LockOff(); throw e; }
+    Promise.resolve(r).then(t50LockOff, t50LockOff);
+    return r;
+  };
+  w._t50UserOp = fn;
+  return w;
+}
+const T50_USER_OPS = ['splitProductRow', 'uploadProductPhoto', 'deleteBlCoFile', 'loadCustomsProgress', 'bulkFillRates', 'downloadInvoiceExcel', 'downloadBatchFreightInvoice', 'savePaymentInvoiceForAgent', 'processExcelUpload', 'downloadBatchIp', 'saveBatchDocs', 'copyCoRequest'];
+function t50WrapUserOps() { T50_USER_OPS.forEach(n => { const f = window[n]; if (typeof f === 'function' && !f._t50UserOp) window[n] = t50UserOp(f); }); }
 // [6판 L1] 전체 저장 쓰기 내용 고정 — 저장이 시작할 때(첫 await 전) 화면 · state 에서 쓰기 내용을 모두 만든다. 만드는 식은 5판 각 단계 그대로(위치만 앞으로).
 //   만들다 오류가 나면 그 단계 쓰기 자리에서 던진다(t50Val) — 앞 단계 쓰기 · 오류 배너 단계명이 5판과 같다. 안내(toast) · 화면 반영은 쓰기 단계에서.
 function t50Cap(fn) { try { return { v: fn() }; } catch (e) { return { e }; } }
@@ -21072,6 +21091,7 @@ async function copyCoRequest() {
   // 진입 시도
   checkExisting();
 })();
+t50WrapUserOps();   // [11판 S1] 두 스크립트의 처리기 정의가 모두 끝난 뒤 감쌈(인라인 onclick · onchange 가 부르는 전역 이름을 바꿈)
 
 </script>
 
