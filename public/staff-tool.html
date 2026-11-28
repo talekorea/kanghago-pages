@@ -18162,6 +18162,10 @@ function t50ShipFlushOne(sid) {   // 이 사서함의 남은 지연 저장을 �
   return Promise.all(es.map(e => e.p)).then(r => { let k = 0; es.forEach((e, i) => { if (e.n > es[k].n) k = i; }); return r[k]; });
 }
 function t50ShipDropFailed() { Object.keys(_t50ShipRun).forEach(sid => { if (!_shipMethodSaveTimers[sid]) delete _t50ShipRun[sid]; }); }   // 사용자 불러오기 = 화면이 Airtable 값으로 바뀜 → 실패해 남은 것은 버림
+async function t50ShipBoxIdsNow(sid, name) {   // [10판 R1] 대상 사서함(고정)의 지금 Boxes 레코드 ID — Airtable 에서 다시 읽음 · Shipment 연결이 대상 사서함인 것만(다른 사서함 박스 0 · M2)
+  const recs = await apiPaged(`/${TABLES.Boxes}?filterByFormula=${encodeURIComponent(`SEARCH('${name}',ARRAYJOIN({Shipment}))`)}&fields[]=Shipment`);
+  return recs.filter(r => ((r.fields && r.fields.Shipment) || []).includes(sid)).map(r => r.id);
+}
 function onShipMethodChange() {
   if (!state.shipment) return;
   const sel = document.querySelector('input[name="shipMethodSelect"]:checked');
@@ -18202,11 +18206,13 @@ function onShipMethodChange() {
   // Airtable 저장 (1초 디바운스)
   // [7판 M2] 대상 = 바꾼 순간의 사서함 ID 와 그 사서함 박스 레코드 ID(고정) — 1초 안에 다른 사서함을 불러와도 그 사서함에는 쓰지 않는다. 표시 반영은 화면 = 대상일 때만.
   const _sid = state.shipment.id;
+  const _sname = state.shipment.fields['사서함'] || '';   // [10판 R1] 다시 읽기 대상 사서함 이름(바꾼 순간 고정)
   const _ids = (_t50Sync && !state._t50ShipMixed) ? [...new Set(Object.values(state.boxes || {}).map(b => b && b.recordId).filter(Boolean))] : null;
   const statusEl = document.getElementById('shipMethodSaveStatus');
   if (statusEl) statusEl.textContent = '⏳ 저장 대기...';
   clearTimeout(_shipMethodSaveTimers[_sid]);
   const _n = ++_t50ShipRunSeq; _t50ShipLastN[_sid] = _n;
+  let _reread = false;   // [10판 R1] 박스 PATCH 가 한 번 실패하면 true — 그 뒤 실행(다시 읽어 1회 · 다음 [저장]의 다시 실행)은 고정 ID 대신 다시 읽은 ID
   _t50ShipRun[_sid] = { n: _n, run: async () => {   // [9판 Q1 · Q2] 타이머 · 바로 실행(t50ShipGo) 이 같은 함수 — 반환 true = 성공 · false = 실패
     const _on = () => t50OnShip(_sid);
     try {
@@ -18217,7 +18223,9 @@ function onShipMethodChange() {
       let _nb = 0;
       if (_ids) {
         const _v = normalizeShipType(val);
-        for (let i = 0; i < _ids.length; i += 10) { await api('PATCH', `/${TABLES.Boxes}`, { records: _ids.slice(i, i + 10).map(id => ({ id, fields: { '배송방식': _v } })), typecast: true }); _nb += Math.min(10, _ids.length - i); }
+        const _patch = async ids => { for (let i = 0; i < ids.length; i += 10) await api('PATCH', `/${TABLES.Boxes}`, { records: ids.slice(i, i + 10).map(id => ({ id, fields: { '배송방식': _v } })), typecast: true }); return ids.length; };
+        if (!_reread) { try { _nb = await _patch(_ids); } catch (e) { _reread = true; } }   // [10판 R1] 고정 ID 로 실패(예: 그 사이 박스 자동 저장이 레코드를 지움)
+        if (_reread) _nb = await _patch(await t50ShipBoxIdsNow(_sid, _sname));   // 다시 읽은 지금 레코드로 1회 — 다시 읽기 · 이 PATCH 도 실패하면 아래 catch(9판 실패 처리 그대로)
       }
       if (statusEl && _on()) { statusEl.textContent = '✓ 저장됨 — ' + val + (_nb ? ` (박스 ${_nb}개 같은 값)` : ''); setTimeout(() => { statusEl.textContent = ''; }, 1500); }
       else if (!_on()) { try { log(`ℹ 배송방식 저장 끝(${val}) — 대상 사서함 ${_sid} · 지금 화면은 다른 사서함이라 표시하지 않음`, 'dim'); } catch (_) {} }
