@@ -12078,9 +12078,18 @@ let _t50LockN = 0, _t50LockSlowTimer = null, _t50LockInert = [];
 let _t50LockAria = [];
 const T50_LOCK_SLOW_MS = 30000;
 const T50_LOCK_SLOW_MSG = '저장 응답이 늦어지고 있습니다. 끝나지 않으면 새로고침해 주십시오(저장되지 않은 입력은 사라집니다).';
-function t50LockOn(msg) {
+// [12판 T3] 겹친 잠금의 문구 — 건 순서대로 쌓고, 화면 문구 = 가장 최근에 건 잠금의 문구 · 그 잠금이 풀리면 남은 잠금 가운데 가장 최근 것의 문구(30초 문구도 같음).
+//   t50LockOn 은 건 잠금(표)을 돌려주고 t50LockOff(표) 는 그 잠금만 뺀다(표 없이 부르면 가장 최근 것). 잠금 수 · 30초 타이머 · inert · aria-disabled · 자동 해제 없음은 8판 그대로.
+let _t50LockStack = [];
+function t50LockShowTop() {
+  const top = _t50LockStack[_t50LockStack.length - 1]; if (!top) return;
+  const tx = document.getElementById('t50SaveLockText'); if (tx) tx.textContent = top.msg;
+  const slow = document.getElementById('t50SaveLockSlow'); if (slow && slow.style.display === 'block') slow.textContent = top.slow;
+}
+function t50LockOn(msg, slowMsg) {
   if (_t50LockN === 0) { const a0 = document.activeElement; if (a0 && a0 !== document.body && typeof a0.blur === 'function') a0.blur(); }   // 잠그기 전에 — 마지막 입력의 change 가 막히지 않게
-  if (_t50LockN++ !== 0) return;
+  const k = { msg: msg || '💾 저장 중…', slow: slowMsg || T50_LOCK_SLOW_MSG }; _t50LockStack.push(k);   // [12판 T3]
+  if (_t50LockN++ !== 0) { t50LockShowTop(); return k; }
   let ov = document.getElementById('t50SaveLock');
   if (!ov) {
     ov = document.createElement('div'); ov.id = 't50SaveLock';
@@ -12099,11 +12108,14 @@ function t50LockOn(msg) {
   }
   Array.from(document.body.children).forEach(el => { if (el !== ov && el.id !== 'toastContainer') { if (!el.hasAttribute('inert')) { el.setAttribute('inert', ''); _t50LockInert.push(el); } if (el.getAttribute('aria-disabled') !== 'true') { el.setAttribute('aria-disabled', 'true'); _t50LockAria.push(el); } } });
   const active = document.activeElement; if (active && active !== document.body && typeof active.blur === 'function') active.blur();
-  _t50LockSlowTimer = setTimeout(() => { if (_t50LockN) { const slow = document.getElementById('t50SaveLockSlow'); if (slow) { slow.textContent = T50_LOCK_SLOW_MSG; slow.style.display = 'block'; } } }, T50_LOCK_SLOW_MS);
+  _t50LockSlowTimer = setTimeout(() => { if (_t50LockN) { const slow = document.getElementById('t50SaveLockSlow'); if (slow) { const top = _t50LockStack[_t50LockStack.length - 1]; slow.textContent = top ? top.slow : T50_LOCK_SLOW_MSG; slow.style.display = 'block'; } } }, T50_LOCK_SLOW_MS);
+  return k;
 }
-function t50LockOff() {
+function t50LockOff(k) {
   if (!_t50LockN) return;
-  if (--_t50LockN > 0) return;
+  const i = _t50LockStack.lastIndexOf(k); if (_t50LockStack.length) _t50LockStack.splice(i >= 0 ? i : _t50LockStack.length - 1, 1);   // [12판 T3] 이 잠금만 뺌(표 없으면 가장 최근 것)
+  if (--_t50LockN > 0) { t50LockShowTop(); return; }
+  _t50LockStack = [];
   clearTimeout(_t50LockSlowTimer); _t50LockSlowTimer = null;
   _t50LockAria.forEach(el => el.removeAttribute('aria-disabled')); _t50LockAria = [];
   _t50LockInert.forEach(el => el.removeAttribute('inert')); _t50LockInert = [];
@@ -12136,9 +12148,9 @@ window.addEventListener('click', e => {
   e.preventDefault(); e.stopImmediatePropagation();
   if (_t50FinishBusy) return;
   _t50FinishBusy = true;
-  t50LockOn('💾 저장 마무리 중…');
+  const lk = t50LockOn('💾 저장 마무리 중…');   // [12판 T3] 이 잠금의 표
   t50FinishWrites().catch(() => true).then(fail => {
-    _t50FinishBusy = false; t50LockOff();
+    _t50FinishBusy = false; t50LockOff(lk);
     if (fail && typeof toastWarn === 'function') toastWarn('「4. 배송방식」 저장이 실패한 변경은 저장되지 않았습니다 — 불러온 화면은 Airtable 값입니다', { title: '⚠ 배송방식 저장 실패' });
     b.click();   // 원래 버튼 동작(이번에는 남은 쓰기 없음 → 위에서 그대로 통과)
   });
@@ -12156,26 +12168,30 @@ function t50ShipFirst(fn) {
     return false;
   });
 }
-function saveAll(skipReload) { t50LockOn(); try { const p = t50SaveSerial('저장', () => t50ShipFirst(() => _t50SaveAllRun(skipReload)), false); p.then(t50LockOff, t50LockOff); return p; } catch (e) { t50LockOff(); throw e; } }   // [5판 K1] 박스 쓰는 저장 한 줄 세우기 · [8판 P1] 불린 순간부터 끝(성공 · 실패 · 예외 · 취소)까지 화면 잠금 · [9판 Q2] 쓰기 내용 만들기 전 배송방식 지연 저장 먼저
+function saveAll(skipReload) { const lk = t50LockOn(); try { const p = t50SaveSerial('저장', () => t50ShipFirst(() => _t50SaveAllRun(skipReload)), false); p.then(() => t50LockOff(lk), () => t50LockOff(lk)); return p; } catch (e) { t50LockOff(lk); throw e; } }   // [5판 K1] 박스 쓰는 저장 한 줄 세우기 · [8판 P1] 불린 순간부터 끝(성공 · 실패 · 예외 · 취소)까지 화면 잠금 · [9판 Q2] 쓰기 내용 만들기 전 배송방식 지연 저장 먼저
 // [11판 S1] 사용자가 시작한 「기록을 쓰는 작업」(T50_USER_OPS · 응답을 기다린 뒤 [저장]이 쓰는 칸을 쓰거나 · 끝나는 순간의 화면 사서함에 쓰거나 · 화면 기록을 바꾸는 처리기) =
 //   누른 순간부터 끝(성공 · 실패 · 예외 · prompt/confirm 취소)까지 [저장]과 같은 잠금(문구 「💾 처리 중…」 · 30초 문구 · 자동 해제 없음 · 잠금 수 겹침) — 그동안 [저장] · 사서함 불러오기 · 다른 입력은 시작할 수 없다.
 //   사용자 이벤트(click · change · input · keydown · keyup · submit) 처리 중에 불린 때만 잠근다 — 다른 함수가 안에서 부르는 것(일괄 · 저장 끝 · 타이머 뒤)은 원래 그대로. 처리기 안의 저장 · 불러오기 · 다시 그리기 · prompt/confirm/alert 는 그대로.
 const T50_USER_OP_EV = /^(click|change|input|keydown|keyup|submit)$/;
-function t50UserOp(fn) {   // fn 을 감싼 함수 — 사용자 이벤트 중에 불리면 잠그고 fn 의 약속이 끝나면(성공 · 실패) 푼다
+function t50UserOp(fn, msg, slowMsg) {   // fn 을 감싼 함수 — 사용자 이벤트 중에 불리면 잠그고 fn 의 약속이 끝나면(성공 · 실패) 푼다 · [12판] msg · slowMsg = 이 잠금의 문구 · 30초 문구(없으면 「💾 처리 중…」 · 저장 30초 문구)
   const w = function (...a) {
     const ev = window.event;
     if (!ev || !T50_USER_OP_EV.test(ev.type)) return fn.apply(this, a);
-    t50LockOn('💾 처리 중…');
+    const lk = t50LockOn(msg || '💾 처리 중…', slowMsg);
     let r;
-    try { r = fn.apply(this, a); } catch (e) { t50LockOff(); throw e; }
-    Promise.resolve(r).then(t50LockOff, t50LockOff);
+    try { r = fn.apply(this, a); } catch (e) { t50LockOff(lk); throw e; }
+    Promise.resolve(r).then(() => t50LockOff(lk), () => t50LockOff(lk));
     return r;
   };
   w._t50UserOp = fn;
   return w;
 }
-const T50_USER_OPS = ['splitProductRow', 'uploadProductPhoto', 'deleteBlCoFile', 'loadCustomsProgress', 'bulkFillRates', 'downloadInvoiceExcel', 'downloadBatchFreightInvoice', 'savePaymentInvoiceForAgent', 'processExcelUpload', 'downloadBatchIp', 'saveBatchDocs', 'copyCoRequest'];
-function t50WrapUserOps() { T50_USER_OPS.forEach(n => { const f = window[n]; if (typeof f === 'function' && !f._t50UserOp) window[n] = t50UserOp(f); }); }
+const T50_USER_OPS = ['splitProductRow', 'uploadProductPhoto', 'deleteBlCoFile', 'loadCustomsProgress', 'bulkFillRates', 'downloadInvoiceExcel', 'downloadBatchFreightInvoice', 'savePaymentInvoiceForAgent', 'processExcelUpload', 'downloadBatchIp', 'saveBatchDocs', 'copyCoRequest', 'refreshOfficialRates'];   // [12판 T2] refreshOfficialRates = 「🔄 고시환율로 갱신」 · 선적일 · 입항일 변경의 환율 조회(도구 시작 · 불러오기 안의 환율 조회는 사용자 이벤트 밖이라 그대로)
+// [12판 T1] 사용자가 시작한 사서함 불러오기([불러오기] · [새로고침] · Q1 기다림 뒤 이어서) = 누른 순간부터 끝(성공 · 실패 · 예외)까지 잠금(문구 「📂 불러오는 중…」 · 30초 문구 = 불러오기 문구 · 자동 해제 없음).
+//   loadShipment 본문은 그대로 — 바깥에서 같은 방식(t50UserOp)으로 감쌈. 저장 끝의 다시 불러오기 · 일괄 안 불러오기는 사용자 이벤트 밖이라 그대로(바깥 잠금 안).
+const T50_LOAD_LOCK_MSG = '📂 불러오는 중…';
+const T50_LOAD_SLOW_MSG = '불러오기가 오래 걸리고 있습니다. 잠시만 기다려 주십시오. 끝나지 않으면 새로고침해 주십시오.';
+function t50WrapUserOps() { T50_USER_OPS.forEach(n => { const f = window[n]; if (typeof f === 'function' && !f._t50UserOp) window[n] = t50UserOp(f); }); const L = window.loadShipment; if (typeof L === 'function' && !L._t50UserOp) window.loadShipment = t50UserOp(L, T50_LOAD_LOCK_MSG, T50_LOAD_SLOW_MSG); }
 // [6판 L1] 전체 저장 쓰기 내용 고정 — 저장이 시작할 때(첫 await 전) 화면 · state 에서 쓰기 내용을 모두 만든다. 만드는 식은 5판 각 단계 그대로(위치만 앞으로).
 //   만들다 오류가 나면 그 단계 쓰기 자리에서 던진다(t50Val) — 앞 단계 쓰기 · 오류 배너 단계명이 5판과 같다. 안내(toast) · 화면 반영은 쓰기 단계에서.
 function t50Cap(fn) { try { return { v: fn() }; } catch (e) { return { e }; } }
